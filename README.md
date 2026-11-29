@@ -66,6 +66,11 @@ Additional screenshots and contribution guidance are available in
 ## Features
 
 - Visual SQLite blocks with snapping, editing, compilation, and execution.
+- Copy nodes between query tabs with Cmd/Ctrl+C and Cmd/Ctrl+V or the
+  right-click menu. Shift-click selects multiple nodes; embedded values and
+  connections within the selection are preserved.
+- Choose whether to run all workspace tabs in order or only the current tab
+  using the selector beside the tabs. The choice is saved with the project.
 - SQLite function catalog, including visual Unix timestamp to date/time
   conversion with `datetime(..., 'unixepoch')`.
 - Per-column SELECT aliases, including multiple aliases in a single query and

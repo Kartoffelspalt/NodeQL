@@ -181,7 +181,8 @@ abstract class BlockNode {
     BlockNode node;
     switch (type) {
       case BlockType.eventGreenFlag:
-        node = EventBlock(id: json['id'] as String, position: offset);
+        node = EventBlock(id: json['id'] as String, position: offset)
+          ..inputs.addAll(inputs);
       case BlockType.sqlSelect:
         node = OperatorBlock(
           id: json['id'] as String,

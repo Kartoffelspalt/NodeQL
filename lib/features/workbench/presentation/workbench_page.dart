@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:nodeql/core/platform/picked_file.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -177,6 +178,12 @@ class _OpenProjectIntent extends Intent {
 
 class _SaveProjectAsIntent extends Intent {
   const _SaveProjectAsIntent();
+}
+
+class _CycleWorkspaceTabIntent extends Intent {
+  const _CycleWorkspaceTabIntent({this.backwards = false});
+
+  final bool backwards;
 }
 
 enum _SettingsAction { plugins, languages, tutorial, about }
@@ -712,23 +719,31 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       compileResult: compileResult,
     );
     return Shortcuts(
-      shortcuts: const <ShortcutActivator, Intent>{
-        SingleActivator(LogicalKeyboardKey.keyS, meta: true):
-            _SaveProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyS, control: true):
-            _SaveProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true):
-            _NewProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyN, control: true, shift: true):
-            _NewProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyO, meta: true, shift: true):
-            _OpenProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyO, control: true, shift: true):
-            _OpenProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyS, meta: true, shift: true):
-            _SaveProjectAsIntent(),
-        SingleActivator(LogicalKeyboardKey.keyS, control: true, shift: true):
-            _SaveProjectAsIntent(),
+      shortcuts: <ShortcutActivator, Intent>{
+        ...const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.keyS, meta: true):
+              _SaveProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyS, control: true):
+              _SaveProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true):
+              _NewProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyN, control: true, shift: true):
+              _NewProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyO, meta: true, shift: true):
+              _OpenProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyO, control: true, shift: true):
+              _OpenProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyS, meta: true, shift: true):
+              _SaveProjectAsIntent(),
+          SingleActivator(LogicalKeyboardKey.keyS, control: true, shift: true):
+              _SaveProjectAsIntent(),
+        },
+        if (!_showCustomSqlEditor) ...const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.tab, control: true):
+              _CycleWorkspaceTabIntent(),
+          SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true):
+              _CycleWorkspaceTabIntent(backwards: true),
+        },
       },
       child: Actions(
         actions: <Type, Action<Intent>>{
@@ -753,6 +768,17 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
           _SaveProjectAsIntent: CallbackAction<_SaveProjectAsIntent>(
             onInvoke: (_) {
               unawaited(_saveProjectAs(context));
+              return null;
+            },
+          ),
+          _CycleWorkspaceTabIntent: CallbackAction<_CycleWorkspaceTabIntent>(
+            onInvoke: (intent) {
+              if (ref.read(workspaceProvider).draggingId == null &&
+                  ref
+                      .read(workspaceTabsProvider.notifier)
+                      .cycleTab(backwards: intent.backwards)) {
+                _workspaceFocus.requestFocus();
+              }
               return null;
             },
           ),
@@ -1012,6 +1038,9 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                                     end: workspaceRightInset,
                                                     child: _WorkspaceTabsBar(
                                                       catalog: catalog,
+                                                      onWorkspaceSelected:
+                                                          _workspaceFocus
+                                                              .requestFocus,
                                                     ),
                                                   ),
                                                 ],
@@ -6836,10 +6865,111 @@ class _PaletteCard extends StatelessWidget {
 
 const _workspaceTabsHeight = 52.0;
 
-class _WorkspaceTabsBar extends ConsumerWidget {
-  const _WorkspaceTabsBar({required this.catalog});
+class _WorkspaceTabsBar extends ConsumerStatefulWidget {
+  const _WorkspaceTabsBar({required this.catalog, this.onWorkspaceSelected});
 
   final TranslationCatalog catalog;
+  final VoidCallback? onWorkspaceSelected;
+
+  @override
+  ConsumerState<_WorkspaceTabsBar> createState() => _WorkspaceTabsBarState();
+}
+
+class _WorkspaceTabsBarState extends ConsumerState<_WorkspaceTabsBar> {
+  static const _swipeDistance = 36.0;
+  static const _scrollGestureGap = Duration(milliseconds: 160);
+
+  final _tabKeys = <String, GlobalKey>{};
+  Timer? _scrollGestureEnd;
+  double _scrollDistance = 0;
+  bool _scrollSwitchedTab = false;
+  double _touchDistance = 0;
+  Offset _trackpadPan = Offset.zero;
+  bool _trackpadIsPan = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _revealActiveTab();
+  }
+
+  @override
+  void dispose() {
+    _scrollGestureEnd?.cancel();
+    super.dispose();
+  }
+
+  void _revealActiveTab() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final id = ref.read(workspaceTabsProvider).activeTabId;
+      final tabContext = _tabKeys[id]?.currentContext;
+      final tab = tabContext?.findRenderObject();
+      if (tabContext == null || tab == null) return;
+      final scroll = Scrollable.of(tabContext).position;
+      final viewport = RenderAbstractViewport.of(tab);
+      final start = viewport.getOffsetToReveal(tab, 0).offset;
+      final end = viewport.getOffsetToReveal(tab, 1).offset;
+      // Keep fully visible tabs in place. Align oversized tabs at the start.
+      final target = scroll.pixels.clamp(math.min(start, end), start);
+      final offset = target.clamp(
+        scroll.minScrollExtent,
+        scroll.maxScrollExtent,
+      );
+      if (offset != scroll.pixels) scroll.jumpTo(offset.toDouble());
+    });
+  }
+
+  void _switchTab({required bool backwards}) {
+    if (ref.read(workspaceProvider).draggingId != null) return;
+    if (ref
+        .read(workspaceTabsProvider.notifier)
+        .cycleTab(backwards: backwards)) {
+      widget.onWorkspaceSelected?.call();
+    }
+  }
+
+  void _switchForHorizontalScroll(double delta) {
+    final ltr = Directionality.of(context) == TextDirection.ltr;
+    _switchTab(backwards: (delta < 0) == ltr);
+  }
+
+  void _finishSwipe(Offset movement) {
+    if (movement.dx.abs() >= _swipeDistance &&
+        movement.dx.abs() > movement.dy.abs()) {
+      _switchForHorizontalScroll(-movement.dx);
+    }
+  }
+
+  void _handleScroll(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || event.scrollDelta == Offset.zero) {
+      return;
+    }
+    final delta = event.scrollDelta;
+    final horizontal = delta.dx.abs() > delta.dy.abs();
+    if (!horizontal && event.kind == PointerDeviceKind.trackpad) return;
+
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      if (!horizontal) {
+        _switchTab(backwards: delta.dy < 0);
+        return;
+      }
+
+      // Desktop trackpads can also report a series of horizontal scroll events.
+      // Treat the series, including momentum, as a single swipe.
+      _scrollGestureEnd?.cancel();
+      _scrollGestureEnd = Timer(_scrollGestureGap, () {
+        _scrollDistance = 0;
+        _scrollSwitchedTab = false;
+      });
+      if (_scrollSwitchedTab) return;
+      _scrollDistance += delta.dx;
+      if (_scrollDistance.abs() >= _swipeDistance) {
+        _scrollSwitchedTab = true;
+        _switchForHorizontalScroll(_scrollDistance);
+      }
+    });
+  }
 
   Future<void> _renameTab(
     BuildContext context,
@@ -6848,8 +6978,10 @@ class _WorkspaceTabsBar extends ConsumerWidget {
   ) async {
     final renamed = await showDialog<String>(
       context: context,
-      builder: (_) =>
-          _RenameWorkspaceTabDialog(catalog: catalog, initialName: tab.name),
+      builder: (_) => _RenameWorkspaceTabDialog(
+        catalog: widget.catalog,
+        initialName: tab.name,
+      ),
     );
     if (renamed != null) controller.renameTab(tab.id, renamed);
   }
@@ -6859,6 +6991,7 @@ class _WorkspaceTabsBar extends ConsumerWidget {
     WorkspaceTab tab,
     WorkspaceTabsController controller,
   ) async {
+    final catalog = widget.catalog;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -6889,16 +7022,24 @@ class _WorkspaceTabsBar extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
+    final catalog = widget.catalog;
+    ref.listen(
+      workspaceTabsProvider.select((state) => state.activeTabId),
+      (_, _) => _revealActiveTab(),
+    );
     final tabsState = ref.watch(workspaceTabsProvider);
     final controller = ref.read(workspaceTabsProvider.notifier);
+    final tabIds = tabsState.tabs.map((tab) => tab.id).toSet();
+    _tabKeys.removeWhere((id, _) => !tabIds.contains(id));
     final colors = NodeQlWorkbenchColors.of(context);
     final surfaceStyle = NodeQlSurfaceStyle.of(context);
     final tabActionRadius = surfaceStyle.innerRadius(
       outerRadius: surfaceStyle.radiusSmall,
       gap: 4,
     );
-    return Container(
+    final tabBar = Container(
+      key: const ValueKey<String>('workspace-tabs-bar'),
       height: _workspaceTabsHeight,
       padding: const EdgeInsets.fromLTRB(8, 6, 6, 6),
       decoration: BoxDecoration(
@@ -6912,20 +7053,61 @@ class _WorkspaceTabsBar extends ConsumerWidget {
       ),
       child: Row(
         children: [
-          Tooltip(
-            message: catalog.text('tabs.executionOrder'),
+          PopupMenuButton<WorkspaceExecutionMode>(
+            key: const ValueKey<String>('workspace-execution-mode'),
+            tooltip:
+                '${catalog.text('tabs.executionMode')}\n'
+                '${catalog.text(tabsState.executionMode == WorkspaceExecutionMode.allTabs ? 'tabs.runAll' : 'tabs.runCurrent')}',
+            initialValue: tabsState.executionMode,
+            onSelected: (mode) {
+              controller.setExecutionMode(mode);
+              widget.onWorkspaceSelected?.call();
+            },
+            itemBuilder: (context) => [
+              for (final mode in WorkspaceExecutionMode.values)
+                CheckedPopupMenuItem<WorkspaceExecutionMode>(
+                  key: ValueKey<String>('workspace-execution-${mode.name}'),
+                  value: mode,
+                  checked: tabsState.executionMode == mode,
+                  child: Text(
+                    catalog.text(
+                      mode == WorkspaceExecutionMode.allTabs
+                          ? 'tabs.runAll'
+                          : 'tabs.runCurrent',
+                    ),
+                  ),
+                ),
+            ],
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              child: Icon(
-                Icons.low_priority_rounded,
-                size: 20,
-                color: colors.muted,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    tabsState.executionMode == WorkspaceExecutionMode.allTabs
+                        ? Icons.low_priority_rounded
+                        : Icons.play_arrow_rounded,
+                    size: 20,
+                    color: colors.muted,
+                  ),
+                  Icon(
+                    Icons.arrow_drop_down_rounded,
+                    size: 18,
+                    color: colors.muted,
+                  ),
+                ],
               ),
             ),
           ),
           Expanded(
             child: ReorderableListView.builder(
               scrollDirection: Axis.horizontal,
+              physics: const NeverScrollableScrollPhysics(),
+              // Tabs have variable widths. Keep their layouts available so a
+              // shortcut can reveal even the last tab when wrapping backwards.
+              scrollCacheExtent: ScrollCacheExtent.pixels(
+                tabsState.tabs.length * 320.0,
+              ),
               buildDefaultDragHandles: false,
               itemCount: tabsState.tabs.length,
               onReorderItem: controller.reorderTabs,
@@ -6945,6 +7127,7 @@ class _WorkspaceTabsBar extends ConsumerWidget {
                   key: ValueKey<String>('workspace-tab-${tab.id}'),
                   padding: const EdgeInsetsDirectional.only(end: 6),
                   child: Material(
+                    key: _tabKeys.putIfAbsent(tab.id, GlobalKey.new),
                     color: selected
                         ? Theme.of(context).colorScheme.primary
                         : colors.panelElevated,
@@ -6952,7 +7135,10 @@ class _WorkspaceTabsBar extends ConsumerWidget {
                       surfaceStyle.radiusSmall,
                     ),
                     child: InkWell(
-                      onTap: () => controller.selectTab(tab.id),
+                      onTap: () {
+                        controller.selectTab(tab.id);
+                        widget.onWorkspaceSelected?.call();
+                      },
                       borderRadius: BorderRadius.circular(
                         surfaceStyle.radiusSmall,
                       ),
@@ -7140,15 +7326,42 @@ class _WorkspaceTabsBar extends ConsumerWidget {
           ),
           IconButton(
             key: const ValueKey<String>('workspace-tab-add'),
-            onPressed: () => controller.addTab(
-              name: catalog.text('tabs.defaultName', {
-                'number': '${tabsState.tabs.length + 1}',
-              }),
-            ),
+            onPressed: () {
+              controller.addTab(
+                name: catalog.text('tabs.defaultName', {
+                  'number': '${tabsState.tabs.length + 1}',
+                }),
+              );
+              widget.onWorkspaceSelected?.call();
+            },
             tooltip: catalog.text('tabs.add'),
             icon: const Icon(Icons.add_rounded),
           ),
         ],
+      ),
+    );
+    return Listener(
+      onPointerSignal: _handleScroll,
+      onPointerPanZoomStart: (_) {
+        _trackpadPan = Offset.zero;
+        _trackpadIsPan = true;
+      },
+      onPointerPanZoomUpdate: (event) {
+        _trackpadPan = event.pan;
+        if ((event.scale - 1).abs() > 0.02 || event.rotation.abs() > 0.02) {
+          _trackpadIsPan = false;
+        }
+      },
+      onPointerPanZoomEnd: (_) {
+        if (_trackpadIsPan) _finishSwipe(_trackpadPan);
+      },
+      child: GestureDetector(
+        supportedDevices: const {PointerDeviceKind.touch},
+        dragStartBehavior: DragStartBehavior.down,
+        onHorizontalDragStart: (_) => _touchDistance = 0,
+        onHorizontalDragUpdate: (details) => _touchDistance += details.delta.dx,
+        onHorizontalDragEnd: (_) => _finishSwipe(Offset(_touchDistance, 0)),
+        child: tabBar,
       ),
     );
   }
@@ -7307,6 +7520,24 @@ class _WorkspaceCanvas extends ConsumerWidget {
           if (event is! KeyDownEvent) return KeyEventResult.ignored;
           final keyboard = HardwareKeyboard.instance;
           final cmdOrCtrl = keyboard.isMetaPressed || keyboard.isControlPressed;
+          if (cmdOrCtrl &&
+              !keyboard.isShiftPressed &&
+              !keyboard.isAltPressed &&
+              (event.logicalKey == LogicalKeyboardKey.keyC ||
+                  event.logicalKey == LogicalKeyboardKey.keyV)) {
+            final focusContext = FocusManager.instance.primaryFocus?.context;
+            if (focusContext?.widget is EditableText ||
+                focusContext?.findAncestorWidgetOfExactType<EditableText>() !=
+                    null) {
+              return KeyEventResult.ignored;
+            }
+            if (event.logicalKey == LogicalKeyboardKey.keyC) {
+              controller.copySelected();
+            } else {
+              controller.pasteCopiedNodes();
+            }
+            return KeyEventResult.handled;
+          }
           if (cmdOrCtrl &&
               !keyboard.isShiftPressed &&
               event.logicalKey == LogicalKeyboardKey.keyS) {
@@ -8337,8 +8568,14 @@ class _PointerWorkspaceLayerState
           }
           final node = engine.hitNodeAt(world);
           if (node != null) {
-            engine.selectAtWithMode(world);
-            _showNodeContextMenu(event.position);
+            if (!workspace.selectedBlockIds.contains(node.id)) {
+              engine.selectAtWithMode(world);
+            }
+            unawaited(_showNodeContextMenu(event.position, world));
+          } else {
+            unawaited(
+              _showNodeContextMenu(event.position, world, emptySpace: true),
+            );
           }
           _secondaryPending = false;
           _secondaryDownWorld = null;
@@ -8448,10 +8685,14 @@ class _PointerWorkspaceLayerState
     );
   }
 
-  Future<void> _showNodeContextMenu(Offset globalPosition) async {
+  Future<void> _showNodeContextMenu(
+    Offset globalPosition,
+    Offset worldPosition, {
+    bool emptySpace = false,
+  }) async {
     final catalog = ref.read(translationControllerProvider).catalog;
     final engine = ref.read(workspaceProvider.notifier);
-    final selectedId = ref.read(workspaceProvider).selectedBlockId;
+    final selectedId = emptySpace ? null : engine.hitNodeAt(worldPosition)?.id;
     final hasColumnSource =
         selectedId != null && engine.columnSourceForNode(selectedId) != null;
     final overlay =
@@ -8466,18 +8707,39 @@ class _PointerWorkspaceLayerState
       position: position,
       color: NodeQlWorkbenchColors.of(context).panelElevated,
       items: [
+        if (!emptySpace)
+          PopupMenuItem<String>(
+            value: 'copy',
+            child: Text(catalog.text('workspace.copy')),
+          ),
+        PopupMenuItem<String>(
+          value: 'paste',
+          enabled: engine.canPasteNodes,
+          child: Text(catalog.text('workspace.paste')),
+        ),
         if (hasColumnSource)
           PopupMenuItem<String>(
             value: 'disconnect-column-source',
             child: Text(catalog.text('workspace.disconnectColumns')),
           ),
-        PopupMenuItem<String>(
-          value: 'delete',
-          child: Text(catalog.text('workspace.delete')),
-        ),
+        if (!emptySpace)
+          PopupMenuItem<String>(
+            value: 'delete',
+            child: Text(catalog.text('workspace.delete')),
+          ),
       ],
     );
     if (!mounted || action == null) return;
+    if (action == 'copy') {
+      engine.copySelected();
+      widget.focusNode.requestFocus();
+      return;
+    }
+    if (action == 'paste') {
+      engine.pasteCopiedNodes(position: worldPosition);
+      widget.focusNode.requestFocus();
+      return;
+    }
     if (action == 'disconnect-column-source' && selectedId != null) {
       engine.disconnectColumnSource(selectedId);
       return;
@@ -9977,14 +10239,17 @@ class _NodeView extends ConsumerWidget {
     }
     if (mappedKey == 'columns') {
       final linkedSource = engine.columnSourceForNode(node.id);
+      final joined = _joinedSelectOptions(node, runtime);
       final selectedTable = linkedSource == null
           ? '${node.inputs['table'] ?? engine.contextTableForNode(node.id) ?? ''}'
           : engine.contextTableForNode(node.id) ?? '';
       final picked = await _pickColumnsDialog(
         context: context,
-        columns: _availableColumns(node, runtime, engine),
+        columns: joined?.columns ?? _availableColumns(node, runtime, engine),
+        baseColumnReferences: joined?.baseReferences ?? const {},
         currentValue: '${node.inputs[mappedKey] ?? '*'}',
         selectedTable: selectedTable,
+        hasJoins: joined != null,
         localeCode: localeCode,
       );
       if (picked != null) {
@@ -10519,6 +10784,8 @@ class _NodeView extends ConsumerWidget {
     SqlRuntimeState runtime,
     WorkspaceController engine,
   ) {
+    final joined = _joinedSelectOptions(node, runtime);
+    if (joined != null) return joined.columns;
     final linkedSource = engine.columnSourceForNode(node.id);
     if (linkedSource != null) {
       final linkedColumns = engine.outputColumnsForNode(linkedSource.id);
@@ -10534,12 +10801,6 @@ class _NodeView extends ConsumerWidget {
               ? engine.contextTableForNode(node.id) ?? ''
               : configuredTable)
         : engine.contextTableForNode(node.id) ?? '';
-    if (_selectHasJoinedSource(node)) {
-      return _qualifiedColumnsForTable(
-        runtime,
-        _selectSourceWithAlias(node, selectedTable),
-      );
-    }
     final schema = runtime.schemas.where((s) => s.name == selectedTable);
     return schema.isEmpty
         ? runtime.schemas
@@ -10549,16 +10810,66 @@ class _NodeView extends ConsumerWidget {
         : schema.first.columns;
   }
 
-  bool _selectHasJoinedSource(BlockNode node) {
-    if (node.type != BlockType.sqlSelect) return false;
-    final seen = <String>{node.id};
-    BlockNode? current = node.next;
-    while (current != null && seen.add(current.id)) {
-      if (isJoinType(current.type)) return true;
-      current = current.next;
-    }
-    return false;
+  ({List<String> columns, Map<String, String> baseReferences})?
+  _joinedSelectOptions(BlockNode select, SqlRuntimeState runtime) {
+    final joins = selectJoinNodes(select).toList(growable: false);
+    if (joins.isEmpty) return null;
+
+    final baseReferences = _projectionColumnReferences(
+      selectSourceNode(select),
+      runtime,
+    );
+    return (
+      columns: <String>{
+        ...baseReferences.values,
+        for (final join in joins)
+          ..._projectionColumnReferences(join, runtime).values,
+      }.toList(growable: false),
+      baseReferences: baseReferences,
+    );
   }
+
+  Map<String, String> _projectionColumnReferences(
+    BlockNode source,
+    SqlRuntimeState runtime,
+  ) {
+    final input = '${source.inputs['table'] ?? ''}'.trim();
+    final reference = _projectionTablePattern.firstMatch(input);
+    if (reference == null) return const {};
+    final table = reference.group(1)!;
+    final name = switch (table[0]) {
+      '"' => table.substring(1, table.length - 1).replaceAll('""', '"'),
+      '`' => table.substring(1, table.length - 1).replaceAll('``', '`'),
+      '[' => table.substring(1, table.length - 1),
+      _ => table,
+    };
+    final schema = runtime.schemas
+        .where((schema) => schema.name.toLowerCase() == name.toLowerCase())
+        .firstOrNull;
+    if (schema == null) return const {};
+
+    final alias = '${source.inputs['table_alias'] ?? ''}'.trim();
+    final qualifier = alias.isNotEmpty
+        ? _projectionIdentifier(alias)
+        : reference.group(2) ??
+              (joinTypeForNode(source) == 'SELF' ? 't2' : table);
+    return {
+      for (final column in schema.columns)
+        column.toLowerCase(): '$qualifier.${_projectionIdentifier(column)}',
+    };
+  }
+
+  static const _sqlIdentifierToken =
+      r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)';
+  static final _projectionTablePattern = RegExp(
+    '^(?:$_sqlIdentifierToken\\s*\\.\\s*)?($_sqlIdentifierToken)(?:\\s+(?:AS\\s+)?($_sqlIdentifierToken))?\$',
+    caseSensitive: false,
+  );
+
+  String _projectionIdentifier(String value) =>
+      RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(value)
+      ? value
+      : '"${value.replaceAll('"', '""')}"';
 
   String _selectSourceWithAlias(BlockNode node, String source) {
     final alias = '${node.inputs['table_alias'] ?? ''}'.trim();
@@ -10647,8 +10958,10 @@ class _NodeView extends ConsumerWidget {
   Future<String?> _pickColumnsDialog({
     required BuildContext context,
     required List<String> columns,
+    required Map<String, String> baseColumnReferences,
     required String currentValue,
     required String selectedTable,
+    required bool hasJoins,
     required String localeCode,
   }) {
     final catalog = translationCatalogOf(context);
@@ -10662,19 +10975,24 @@ class _NodeView extends ConsumerWidget {
         r"^datetime\(\s*(.+?)\s*,\s*'unixepoch'\s*\)$",
         caseSensitive: false,
       ).firstMatch(parts.expression);
-      final column = dateTimeMatch?.group(1)?.trim() ?? parts.expression;
+      final expression = dateTimeMatch?.group(1)?.trim() ?? parts.expression;
+      final column =
+          baseColumnReferences[expression.toLowerCase()] ?? expression;
       if (column.isEmpty) continue;
       selectedColumns.add(column);
       aliases[column] = parts.alias;
       if (dateTimeMatch != null) dateTimeColumns.add(column);
     }
+    final options = <String>{...columns, ...selectedColumns};
 
     return showDialog<String>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
           title: Text(
-            catalog.text('editor.chooseColumn', {'table': selectedTable}),
+            hasJoins
+                ? catalog.text('editor.chooseResultColumns')
+                : catalog.text('editor.chooseColumn', {'table': selectedTable}),
           ),
           content: SizedBox(
             width: 440,
@@ -10704,8 +11022,8 @@ class _NodeView extends ConsumerWidget {
                     });
                   },
                 ),
-                if (columns.isNotEmpty) const Divider(height: 1),
-                for (final column in columns)
+                if (options.isNotEmpty) const Divider(height: 1),
+                for (final column in options)
                   Column(
                     children: [
                       CheckboxListTile(
@@ -10716,11 +11034,12 @@ class _NodeView extends ConsumerWidget {
                               ? Icons.label_rounded
                               : Icons.label_outline_rounded,
                         ),
-                        onChanged: selectAll
+                        onChanged: selectAll && !hasJoins
                             ? null
                             : (selected) {
                                 setDialogState(() {
                                   if (selected == true) {
+                                    selectAll = false;
                                     selectedColumns.add(column);
                                   } else {
                                     selectedColumns.remove(column);
@@ -10782,7 +11101,7 @@ class _NodeView extends ConsumerWidget {
                         ),
                     ],
                   ),
-                if (columns.isEmpty)
+                if (options.isEmpty)
                   Padding(
                     padding: const EdgeInsets.all(16),
                     child: Text(catalog.text('editor.noSchemaOptions')),
@@ -10800,7 +11119,7 @@ class _NodeView extends ConsumerWidget {
                   ? () => Navigator.of(context).pop(
                       selectAll
                           ? '*'
-                          : columns
+                          : options
                                 .where(selectedColumns.contains)
                                 .map(
                                   (column) => _projectionWithAlias(
@@ -11425,11 +11744,9 @@ class _NodeView extends ConsumerWidget {
   }
 
   List<String> _selectedColumns(String source) {
-    return source
-        .split(',')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty && e != '*')
-        .toList(growable: false);
+    return splitSqlProjectionList(
+      source,
+    ).where((e) => e != '*').toList(growable: false);
   }
 
   String _removeSelectedColumn(String current, String removeColumn) {

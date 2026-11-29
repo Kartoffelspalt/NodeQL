@@ -23,19 +23,34 @@ class WorkspaceTab {
   );
 }
 
+enum WorkspaceExecutionMode { allTabs, activeTab }
+
 class WorkspaceTabsState {
   const WorkspaceTabsState({
     required this.tabs,
     required this.activeTabId,
+    this.executionMode = WorkspaceExecutionMode.allTabs,
     this.revision = 0,
   });
 
   final List<WorkspaceTab> tabs;
   final String activeTabId;
+  final WorkspaceExecutionMode executionMode;
   final int revision;
 
   WorkspaceTab get activeTab =>
       tabs.firstWhere((tab) => tab.id == activeTabId, orElse: () => tabs.first);
+
+  WorkspaceTabsState copyWith({
+    List<WorkspaceTab>? tabs,
+    String? activeTabId,
+    WorkspaceExecutionMode? executionMode,
+  }) => WorkspaceTabsState(
+    tabs: tabs ?? this.tabs,
+    activeTabId: activeTabId ?? this.activeTabId,
+    executionMode: executionMode ?? this.executionMode,
+    revision: revision + 1,
+  );
 }
 
 final workspaceTabsProvider =
@@ -68,6 +83,11 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
 
   final WorkspaceController _workspace;
 
+  void setExecutionMode(WorkspaceExecutionMode mode) {
+    if (mode == state.executionMode) return;
+    state = state.copyWith(executionMode: mode);
+  }
+
   void addTab({String? name}) {
     final tabs = _withCurrentWorkspace();
     final id = 'query_${DateTime.now().microsecondsSinceEpoch}';
@@ -79,11 +99,7 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
           : 'Query ${tabs.length + 1}',
       workspaceJson: workspaceJson,
     );
-    state = WorkspaceTabsState(
-      tabs: <WorkspaceTab>[...tabs, tab],
-      activeTabId: id,
-      revision: state.revision + 1,
-    );
+    state = state.copyWith(tabs: <WorkspaceTab>[...tabs, tab], activeTabId: id);
     _workspace.loadFromJsonString(workspaceJson);
   }
 
@@ -103,11 +119,7 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
       'pan': <String, double>{'dx': 0, 'dy': 0},
     });
     final tab = WorkspaceTab(id: id, name: name, workspaceJson: workspaceJson);
-    state = WorkspaceTabsState(
-      tabs: <WorkspaceTab>[...tabs, tab],
-      activeTabId: id,
-      revision: state.revision + 1,
-    );
+    state = state.copyWith(tabs: <WorkspaceTab>[...tabs, tab], activeTabId: id);
     _workspace.loadFromJsonString(workspaceJson);
   }
 
@@ -117,12 +129,17 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
     }
     final tabs = _withCurrentWorkspace();
     final target = tabs.firstWhere((tab) => tab.id == id);
-    state = WorkspaceTabsState(
-      tabs: tabs,
-      activeTabId: id,
-      revision: state.revision + 1,
-    );
+    state = state.copyWith(tabs: tabs, activeTabId: id);
     _workspace.loadFromJsonString(target.workspaceJson);
+  }
+
+  bool cycleTab({bool backwards = false}) {
+    final tabs = state.tabs;
+    if (tabs.length < 2) return false;
+    final index = tabs.indexWhere((tab) => tab.id == state.activeTabId);
+    final next = (index + (backwards ? -1 : 1)) % tabs.length;
+    selectTab(tabs[next].id);
+    return true;
   }
 
   void renameTab(String id, String name) {
@@ -135,11 +152,7 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
     }
     final tabs = _withCurrentWorkspace();
     tabs[index] = tabs[index].copyWith(name: trimmedName);
-    state = WorkspaceTabsState(
-      tabs: tabs,
-      activeTabId: state.activeTabId,
-      revision: state.revision + 1,
-    );
+    state = state.copyWith(tabs: tabs);
   }
 
   bool deleteTab(String id) {
@@ -154,11 +167,7 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
       final fallbackIndex = index < tabs.length ? index : tabs.length - 1;
       activeTabId = tabs[fallbackIndex].id;
     }
-    state = WorkspaceTabsState(
-      tabs: tabs,
-      activeTabId: activeTabId,
-      revision: state.revision + 1,
-    );
+    state = state.copyWith(tabs: tabs, activeTabId: activeTabId);
     if (deletingActiveTab) {
       _workspace.loadFromJsonString(
         tabs.firstWhere((tab) => tab.id == activeTabId).workspaceJson,
@@ -174,11 +183,7 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
     if (targetIndex < 0 || targetIndex >= tabs.length) return;
     final moved = tabs.removeAt(oldIndex);
     tabs.insert(targetIndex, moved);
-    state = WorkspaceTabsState(
-      tabs: tabs,
-      activeTabId: state.activeTabId,
-      revision: state.revision + 1,
-    );
+    state = state.copyWith(tabs: tabs);
   }
 
   void resetToCurrentWorkspace({String name = 'Query 1'}) {
@@ -194,6 +199,9 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
 
   List<BlockNode> executionRoots() {
     final currentWorkspace = _workspace.toJsonString();
+    if (state.executionMode == WorkspaceExecutionMode.activeTab) {
+      return _rootsFromJson(currentWorkspace);
+    }
     return <BlockNode>[
       for (final tab in state.tabs)
         ..._rootsFromJson(
@@ -206,6 +214,7 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
     final currentWorkspace = _workspace.toJsonString();
     return <String, dynamic>{
       'activeTabId': state.activeTabId,
+      'executionMode': state.executionMode.name,
       'items': <Map<String, dynamic>>[
         for (final tab in state.tabs)
           <String, dynamic>{
@@ -249,6 +258,11 @@ class WorkspaceTabsController extends StateNotifier<WorkspaceTabsState> {
     state = WorkspaceTabsState(
       tabs: tabs,
       activeTabId: activeId,
+      executionMode:
+          WorkspaceExecutionMode.values
+              .where((mode) => mode.name == raw['executionMode'])
+              .firstOrNull ??
+          WorkspaceExecutionMode.allTabs,
       revision: state.revision + 1,
     );
     _workspace.loadFromJsonString(
