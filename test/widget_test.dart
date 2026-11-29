@@ -2031,6 +2031,36 @@ void main() {
     expect(textValue, findsOneWidget);
     expect(valueSlot, findsOneWidget);
 
+    final dataTypeColor = tester
+        .widget<BlockShape>(
+          find.descendant(of: textValue, matching: find.byType(BlockShape)),
+        )
+        .color;
+    Color? emptySlotColor(String input) {
+      final field =
+          tester
+                  .widget<GestureDetector>(
+                    find.byKey(
+                      ValueKey<String>('inline-slot-${where.id}-$input'),
+                    ),
+                  )
+                  .child
+              as Container;
+      return (field.decoration as BoxDecoration).color;
+    }
+
+    expect(emptySlotColor('value'), dataTypeColor);
+    final regularSlotColor = emptySlotColor('operator');
+    expect(regularSlotColor, isNot(dataTypeColor));
+    expect(emptySlotColor('column'), regularSlotColor);
+
+    workspace.updateInput(where, 'value', '42');
+    await tester.pumpAndSettle();
+    expect(emptySlotColor('value'), regularSlotColor);
+    workspace.updateInput(where, 'value', '');
+    await tester.pumpAndSettle();
+    expect(emptySlotColor('value'), dataTypeColor);
+
     await tester.tap(textValue);
     await tester.pumpAndSettle();
     expect(reporterForInput(where, 'value'), isNull);

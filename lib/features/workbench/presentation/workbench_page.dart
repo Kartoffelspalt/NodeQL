@@ -9080,6 +9080,7 @@ class _NodeView extends ConsumerWidget {
                       ? strings.joinChooseTable
                       : strings.joinChooseColumn)
                 : display,
+            isUnselected: isPlaceholder,
             reporter: reporter,
             rect: Rect.fromLTWH(0, 0, width, key == 'table' ? 26 : 30),
           ),
@@ -9168,15 +9169,17 @@ class _NodeView extends ConsumerWidget {
     required String localeCode,
     required SqlAbstractionMode mode,
   }) {
-    final acceptsReporter = slotAcceptsReporter(slot.rawKey, slot.inputKey);
+    final acceptsDataType = slotAcceptsReporterType(
+      slot.rawKey,
+      slot.inputKey,
+      BlockType.sqlText,
+    );
     return DragTarget<_PaletteDragData>(
-      onWillAcceptWithDetails: (details) =>
-          acceptsReporter &&
-          slotAcceptsReporterType(
-            slot.rawKey,
-            slot.inputKey,
-            details.data.type,
-          ),
+      onWillAcceptWithDetails: (details) => slotAcceptsReporterType(
+        slot.rawKey,
+        slot.inputKey,
+        details.data.type,
+      ),
       onAcceptWithDetails: (details) {
         final reporter = slot.reporter;
         final nestedKey = reporter == null
@@ -9274,6 +9277,8 @@ class _NodeView extends ConsumerWidget {
                   decoration: BoxDecoration(
                     color: highlighted
                         ? const Color(0xFF38BDF8)
+                        : acceptsDataType && slot.isUnselected
+                        ? _sqlColorForType(BlockType.sqlText)
                         : Colors.white.withValues(alpha: 0.22),
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(
@@ -9802,12 +9807,9 @@ class _NodeView extends ConsumerWidget {
       final rawKey = token.substring(1, token.length - 1).trim();
       final inputKey = sqlInputKey(rawKey);
       x += _slotLeadingGap(before, inputKey);
-      final display = _slotDisplay(
-        values[inputKey] ?? _functionArgumentValue(values, inputKey),
-        rawKey,
-        localeCode,
-        mode,
-      );
+      final value =
+          values[inputKey] ?? _functionArgumentValue(values, inputKey);
+      final display = _slotDisplay(value, rawKey, localeCode, mode);
       final reporter = reporterForInput(node, inputKey);
       final slotWidth = _slotWidthForContent(
         display,
@@ -9824,6 +9826,12 @@ class _NodeView extends ConsumerWidget {
             rawKey: rawKey,
             inputKey: inputKey,
             display: display,
+            isUnselected: switch (value) {
+              null => true,
+              String text => text.trim().isEmpty,
+              List items => items.isEmpty,
+              _ => false,
+            },
             reporter: reporter,
             rect: Rect.fromLTWH(
               x,
@@ -11767,6 +11775,7 @@ class _InlineSlotRect {
     required this.rawKey,
     required this.inputKey,
     required this.display,
+    required this.isUnselected,
     required this.reporter,
     required this.rect,
   });
@@ -11774,6 +11783,7 @@ class _InlineSlotRect {
   final String rawKey;
   final String inputKey;
   final String display;
+  final bool isUnselected;
   final BlockNode? reporter;
   final Rect rect;
 }
