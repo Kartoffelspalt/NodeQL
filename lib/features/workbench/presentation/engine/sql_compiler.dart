@@ -1400,40 +1400,19 @@ class SqliteDialectRenderer {
   }
 
   String _qualifySelectColumnsForJoin(BlockNode node, String columns) {
-    if (!_hasJoinAfter(node) || columns.trim() == '*') return columns;
-    final qualifier = _selectProjectionQualifier(node);
+    if (columns.trim() == '*' || selectJoinNodes(node).isEmpty) return columns;
+    final qualifier = _selectProjectionQualifier(selectSourceNode(node));
     if (qualifier == null) return columns;
-    return _splitProjectionList(columns)
+    return splitSqlProjectionList(columns)
         .map((projection) => _qualifySimpleProjection(projection, qualifier))
         .join(', ');
-  }
-
-  bool _hasJoinAfter(BlockNode node) {
-    final seen = <String>{node.id};
-    BlockNode? current = node.next;
-    while (current != null && seen.add(current.id)) {
-      if (isJoinType(current.type)) return true;
-      current = current.next;
-    }
-    return false;
   }
 
   String? _selectProjectionQualifier(BlockNode node) {
     final explicitAlias = '${node.inputs['table_alias'] ?? ''}'.trim();
     if (_isSimpleSqlReference(explicitAlias)) return explicitAlias;
 
-    var source = '${node.inputs['table'] ?? ''}'.trim();
-    if (source.isEmpty || source == 'table_name') {
-      final seen = <String>{node.id};
-      BlockNode? current = node.next;
-      while (current != null && seen.add(current.id)) {
-        if (current.type == BlockType.sqlFrom) {
-          source = '${current.inputs['table'] ?? ''}'.trim();
-          break;
-        }
-        current = current.next;
-      }
-    }
+    final source = '${node.inputs['table'] ?? ''}'.trim();
     if (_isSimpleSqlReference(source)) return source;
 
     final parts = source.split(RegExp(r'\s+'));
@@ -1456,38 +1435,6 @@ class SqliteDialectRenderer {
     ).firstMatch(projection.trim());
     if (match == null) return projection.trim();
     return '$qualifier.${match.group(1)}${match.group(2) ?? ''}';
-  }
-
-  List<String> _splitProjectionList(String source) {
-    final projections = <String>[];
-    var start = 0;
-    var depth = 0;
-    String? quote;
-    for (var index = 0; index < source.length; index++) {
-      final char = source[index];
-      if (quote != null) {
-        if (char == quote) {
-          if (index + 1 < source.length && source[index + 1] == quote) {
-            index++;
-          } else {
-            quote = null;
-          }
-        }
-        continue;
-      }
-      if (char == "'" || char == '"' || char == '`') {
-        quote = char;
-      } else if (char == '(') {
-        depth++;
-      } else if (char == ')' && depth > 0) {
-        depth--;
-      } else if (char == ',' && depth == 0) {
-        projections.add(source.substring(start, index).trim());
-        start = index + 1;
-      }
-    }
-    projections.add(source.substring(start).trim());
-    return projections.where((projection) => projection.isNotEmpty).toList();
   }
 
   String _withIdentifierAlias(String expression, dynamic rawAlias) {
@@ -1611,6 +1558,39 @@ class SqliteDialectRenderer {
     }
     return fallback;
   }
+}
+
+/// Splits a SELECT list without splitting function arguments or identifiers.
+List<String> splitSqlProjectionList(String source) {
+  final projections = <String>[];
+  var start = 0;
+  var depth = 0;
+  String? quote;
+  for (var index = 0; index < source.length; index++) {
+    final char = source[index];
+    if (quote != null) {
+      if (char == quote) {
+        if (index + 1 < source.length && source[index + 1] == quote) {
+          index++;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (char == "'" || char == '"' || char == '`') {
+      quote = char;
+    } else if (char == '(') {
+      depth++;
+    } else if (char == ')' && depth > 0) {
+      depth--;
+    } else if (char == ',' && depth == 0) {
+      projections.add(source.substring(start, index).trim());
+      start = index + 1;
+    }
+  }
+  projections.add(source.substring(start).trim());
+  return projections.where((projection) => projection.isNotEmpty).toList();
 }
 
 class SqliteRenderResult {

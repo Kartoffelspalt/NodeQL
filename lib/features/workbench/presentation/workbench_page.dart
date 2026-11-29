@@ -2,10 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'package:nodeql/core/licenses/license_page.dart';
 import 'package:flutter/foundation.dart';
 import 'package:nodeql/core/platform/picked_file.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart'
+    show RenderAbstractViewport, ScrollCacheExtent;
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,6 +19,7 @@ import 'package:nodeql/engine/plugins/plugin_manifest.dart';
 import 'package:nodeql/engine/plugins/plugin_repository.dart';
 import 'package:nodeql/data/project/project_file_upgrade_service.dart';
 import 'package:nodeql/data/project/project_file_paths.dart';
+import 'package:nodeql/features/workbench/demo/web_demo_project.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_backwards_compiler.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_auto_execution_guard.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_compiler.dart';
@@ -57,7 +61,6 @@ import 'package:nodeql/localization/translation_catalog.dart';
 import 'package:nodeql/localization/translation_controller.dart';
 import 'package:nodeql/localization/translation_language_metadata.dart';
 import 'package:nodeql/localization/translation_models.dart';
-import 'package:nodeql/localization/translation_repository.dart';
 import 'package:nodeql/localization/supported_languages.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
@@ -129,6 +132,7 @@ class _NodeQlAppIcon extends StatelessWidget {
 }
 
 const double _inlineLineHeight = 28;
+const double _workbenchToolbarHeight = 68;
 const double _joinFirstLineOffset = 8;
 const double _joinSecondLineOffset = 18;
 
@@ -149,7 +153,9 @@ double _measureSingleLineText(String text, TextStyle style) {
     maxLines: 1,
     textDirection: TextDirection.ltr,
   )..layout(minWidth: 0, maxWidth: 1600);
-  return painter.width;
+  final width = painter.width;
+  painter.dispose();
+  return width;
 }
 
 class _SimpleNodeDiagnostic {
@@ -173,6 +179,12 @@ class _OpenProjectIntent extends Intent {
 
 class _SaveProjectAsIntent extends Intent {
   const _SaveProjectAsIntent();
+}
+
+class _CycleWorkspaceTabIntent extends Intent {
+  const _CycleWorkspaceTabIntent({this.backwards = false});
+
+  final bool backwards;
 }
 
 enum _SettingsAction { plugins, languages, tutorial, about }
@@ -466,6 +478,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   bool _databaseBrowserOpen = false;
   bool _workshopMode = false;
   OnboardingDefinition? _activeOnboarding;
+  bool _useDefaultOnboarding = false;
   int _onboardingStepIndex = 0;
   static const bool _showStartupHint = false;
 
@@ -520,7 +533,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   }
 
   Future<void> _initializeFirstRunOnboarding() async {
-    if (ref.read(workshopAdminPanelProvider) != null) return;
+    // The web demo opens on an example that visitors can try immediately.
+    if (kIsWeb || ref.read(workshopAdminPanelProvider) != null) return;
     final controller = ref.read(onboardingLaunchProvider.notifier);
     await controller.initialize();
     if (!mounted || !ref.read(onboardingLaunchProvider).shouldShow) return;
@@ -665,7 +679,11 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final translationState = ref.watch(translationControllerProvider);
     final catalog = translationState.catalog;
     final locale = translationState.locale;
-    if (_workshopMode || ref.watch(workshopAdminPanelProvider) != null) {
+    final onboarding = _useDefaultOnboarding && _activeOnboarding != null
+        ? _availableOnboarding(defaultNodeQlOnboarding(catalog))
+        : _activeOnboarding;
+    if (!kIsWeb &&
+        (_workshopMode || ref.watch(workshopAdminPanelProvider) != null)) {
       return _WorkshopProviderScope(onExit: _exitWorkshop);
     }
     // Keep this shell reactive to workspace edits; autosave itself is driven
@@ -702,23 +720,31 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       compileResult: compileResult,
     );
     return Shortcuts(
-      shortcuts: const <ShortcutActivator, Intent>{
-        SingleActivator(LogicalKeyboardKey.keyS, meta: true):
-            _SaveProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyS, control: true):
-            _SaveProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true):
-            _NewProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyN, control: true, shift: true):
-            _NewProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyO, meta: true, shift: true):
-            _OpenProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyO, control: true, shift: true):
-            _OpenProjectIntent(),
-        SingleActivator(LogicalKeyboardKey.keyS, meta: true, shift: true):
-            _SaveProjectAsIntent(),
-        SingleActivator(LogicalKeyboardKey.keyS, control: true, shift: true):
-            _SaveProjectAsIntent(),
+      shortcuts: <ShortcutActivator, Intent>{
+        ...const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.keyS, meta: true):
+              _SaveProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyS, control: true):
+              _SaveProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true):
+              _NewProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyN, control: true, shift: true):
+              _NewProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyO, meta: true, shift: true):
+              _OpenProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyO, control: true, shift: true):
+              _OpenProjectIntent(),
+          SingleActivator(LogicalKeyboardKey.keyS, meta: true, shift: true):
+              _SaveProjectAsIntent(),
+          SingleActivator(LogicalKeyboardKey.keyS, control: true, shift: true):
+              _SaveProjectAsIntent(),
+        },
+        if (!_showCustomSqlEditor) ...const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.tab, control: true):
+              _CycleWorkspaceTabIntent(),
+          SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true):
+              _CycleWorkspaceTabIntent(backwards: true),
+        },
       },
       child: Actions(
         actions: <Type, Action<Intent>>{
@@ -746,6 +772,17 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
               return null;
             },
           ),
+          _CycleWorkspaceTabIntent: CallbackAction<_CycleWorkspaceTabIntent>(
+            onInvoke: (intent) {
+              if (ref.read(workspaceProvider).draggingId == null &&
+                  ref
+                      .read(workspaceTabsProvider.notifier)
+                      .cycleTab(backwards: intent.backwards)) {
+                _workspaceFocus.requestFocus();
+              }
+              return null;
+            },
+          ),
         },
         child: Scaffold(
           backgroundColor: Theme.of(context).scaffoldBackgroundColor,
@@ -757,23 +794,17 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                   children: [
                     _TopBar(
                       catalog: catalog,
-                      languageChoices: <SupportedLanguage>[
-                        ...supportedLanguages,
-                        for (final package in translationState.installed.values)
-                          if (!supportedLanguages.any(
-                            (language) => language.code == package.locale,
-                          ))
-                            SupportedLanguage(
-                              package.locale,
-                              translationNativeName(package.locale),
-                            ),
-                      ],
+                      languageChoices: translationState.languageChoices,
                       localeCode: locale.toLanguageTag(),
                       onLocale: (code) => ref
                           .read(translationControllerProvider.notifier)
                           .setLocaleTag(code),
+                      onManageLanguages: () => _openLanguageManager(context),
                       onPickDb: () =>
                           ref.read(sqlRuntimeProvider.notifier).pickDatabase(),
+                      mountedDatabaseName: kIsWeb && runtime.dbPath != null
+                          ? p.basename(runtime.dbPath!)
+                          : null,
                       canBrowseDb: runtime.dbPath != null,
                       onBrowseDb: () => unawaited(_openDatabaseBrowser()),
                       onExecuteGuarded: () {
@@ -866,8 +897,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                 bottom: workspaceBottomInset,
                                 child: _showCustomSqlEditor
                                     ? Padding(
-                                        padding: EdgeInsets.only(
-                                          right: ideRightInset,
+                                        padding: EdgeInsetsDirectional.only(
+                                          end: ideRightInset,
                                         ),
                                         child: _SqlIdePane(
                                           controller: _customSqlController,
@@ -908,7 +939,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                                           : 300),
                                               ),
                                               curve: Curves.easeOutQuart,
-                                              alignment: Alignment.centerLeft,
+                                              alignment: AlignmentDirectional
+                                                  .centerStart,
                                               clipBehavior: Clip.hardEdge,
                                               child: _Palette(
                                                 key: const ValueKey<String>(
@@ -942,7 +974,11 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                             value: layout.paletteWidth,
                                             resetValue: 250,
                                             axis: _ResizeAxis.horizontal,
-                                            deltaMultiplier: 1,
+                                            deltaMultiplier:
+                                                Directionality.of(context) ==
+                                                    TextDirection.rtl
+                                                ? -1
+                                                : 1,
                                             minValue: 200,
                                             maxValue: 520,
                                             highRefreshMode:
@@ -962,10 +998,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                                       .workspace],
                                               child: Stack(
                                                 children: [
-                                                  Positioned(
+                                                  PositionedDirectional(
                                                     top: 0,
-                                                    left: 0,
-                                                    right: workspaceRightInset,
+                                                    start: 0,
+                                                    end: workspaceRightInset,
                                                     bottom: 0,
                                                     child: Column(
                                                       children: [
@@ -997,12 +1033,15 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                                       ],
                                                     ),
                                                   ),
-                                                  Positioned(
+                                                  PositionedDirectional(
                                                     top: 0,
-                                                    left: 0,
-                                                    right: workspaceRightInset,
+                                                    start: 0,
+                                                    end: workspaceRightInset,
                                                     child: _WorkspaceTabsBar(
                                                       catalog: catalog,
+                                                      onWorkspaceSelected:
+                                                          _workspaceFocus
+                                                              .requestFocus,
                                                     ),
                                                   ),
                                                 ],
@@ -1030,15 +1069,18 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                     ),
                   ],
                 ),
-                if (_activeOnboarding
-                    case final OnboardingDefinition onboarding)
+                if (onboarding != null)
                   Positioned.fill(
+                    top: _workbenchToolbarHeight,
                     child: NodeQlOnboardingOverlay(
                       definition: onboarding,
                       stepIndex: _onboardingStepIndex,
-                      targetRectFor: _onboardingTargetRect,
+                      targetRectFor: (target) => _onboardingTargetRect(
+                        target,
+                      )?.shift(const Offset(0, -_workbenchToolbarHeight)),
                       onNext: _advanceOnboarding,
                       onSkip: _stopOnboarding,
+                      catalog: catalog,
                     ),
                   ),
               ],
@@ -1052,8 +1094,11 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   void _startDefaultOnboarding() {
     setState(() {
       _activeOnboarding = _availableOnboarding(
-        defaultNodeQlOnboarding(Localizations.localeOf(context)),
+        defaultNodeQlOnboarding(
+          ref.read(translationControllerProvider).catalog,
+        ),
       );
+      _useDefaultOnboarding = true;
       _onboardingStepIndex = 0;
     });
   }
@@ -1073,6 +1118,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       if (!mounted) return;
       setState(() {
         _activeOnboarding = _availableOnboarding(definition);
+        _useDefaultOnboarding = false;
         _onboardingStepIndex = 0;
       });
     } on Object catch (error) {
@@ -1140,7 +1186,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       _queuedLivePreviewSql = null;
       return;
     }
-    if (_livePreviewDatabasePath != databasePath) {
+    final databaseChanged = _livePreviewDatabasePath != databasePath;
+    if (databaseChanged) {
       _livePreviewDatabasePath = databasePath;
       _lastLivePreviewSql = '';
       _queuedLivePreviewSql = null;
@@ -1150,7 +1197,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       return;
     }
     _livePreviewDebounce?.cancel();
-    _livePreviewDebounce = Timer(const Duration(milliseconds: 420), () {
+    final delay = kIsWeb && databaseChanged
+        ? Duration.zero
+        : const Duration(milliseconds: 420);
+    _livePreviewDebounce = Timer(delay, () {
       unawaited(_executeLivePreview(normalizedSql, databasePath));
     });
   }
@@ -1237,10 +1287,46 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
 
   Future<void> _initializeAutosave() async {
     try {
-      await _restoreAutosave();
+      final restored = await _restoreAutosave();
+      if (kIsWeb && !restored && mounted) {
+        await _loadWebDemoProject();
+      }
     } finally {
       if (mounted) _autosaveReady = true;
     }
+  }
+
+  Future<void> _loadWebDemoProject() async {
+    final support = await getApplicationSupportDirectory();
+    if (!mounted) return;
+    final databasePath = createWebDemoDatabase(
+      directoryPath: p.join(support.path, 'web_demo'),
+    );
+    final query = SqlToNodesCompiler().compile(webDemoQuery);
+    final workspace = ref.read(workspaceProvider.notifier);
+    workspace.loadFromJsonString(
+      jsonEncode(<String, dynamic>{
+        'roots': query.roots.map((root) => root.toJson()).toList(),
+        'scale': 1,
+        'pan': <String, double>{'dx': 0, 'dy': 0},
+      }),
+    );
+    final demoRoot = ref.read(workspaceProvider).roots.single;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !identical(ref.read(workspaceProvider).roots.firstOrNull, demoRoot)) {
+        return;
+      }
+      workspace.applyRenderMetricsToLayout();
+    });
+    ref
+        .read(workspaceTabsProvider.notifier)
+        .resetToCurrentWorkspace(name: 'Top Math scores');
+    _activeProjectName = 'NodeQL Demo';
+    await ref
+        .read(sqlRuntimeProvider.notifier)
+        .attachDatabasePath(databasePath);
+    if (mounted) await _writeAutosave();
   }
 
   void _scheduleAutosave() {
@@ -1277,7 +1363,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     }
   }
 
-  Future<void> _restoreAutosave() async {
+  Future<bool> _restoreAutosave() async {
     await _loadProjectRegistry();
     await _syncRecentProjectsToNativeMenu();
     final active = _recentProjects
@@ -1296,7 +1382,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
           );
           if (source != null && source.trim().isNotEmpty) {
             await _loadProjectPayload(source, projectPath: activeProjectPath);
-            return;
+            return true;
           }
         } catch (_) {}
       }
@@ -1323,12 +1409,13 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                     : (await legacyScratchQlSqpAutosave.exists()
                           ? legacyScratchQlSqpAutosave
                           : null)));
-    if (sourceFile == null) return;
+    if (sourceFile == null) return false;
 
     final source = await _readBoundedProjectSource(sourceFile);
-    if (source == null || source.trim().isEmpty) return;
+    if (source == null || source.trim().isEmpty) return false;
     await _loadProjectPayload(source);
     await _syncRecentProjectsToNativeMenu();
+    return true;
   }
 
   Future<void> _newProject(BuildContext context) async {
@@ -1860,14 +1947,15 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   Future<void> _openAbout(BuildContext context) async {
     final package = await PackageInfo.fromPlatform();
     if (!context.mounted) return;
-    showLicensePage(
-      context: context,
-      applicationName: 'NodeQL',
-      applicationVersion: '${package.version}+${package.buildNumber}',
-      applicationLegalese: 'Copyright © 2026 NodeQL contributors\nMIT License',
-      applicationIcon: ClipRRect(
-        borderRadius: BorderRadius.circular(12),
-        child: const _NodeQlAppIcon(size: 64),
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => NodeQlLicensePage(
+          applicationVersion: '${package.version}+${package.buildNumber}',
+          applicationIcon: ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: const _NodeQlAppIcon(size: 64),
+          ),
+        ),
       ),
     );
   }
@@ -2030,8 +2118,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
 
   Future<void> _openLanguageManager(BuildContext context) async {
     final controller = ref.read(translationControllerProvider.notifier);
-    await controller.refreshManifest();
-    if (!context.mounted) return;
+    unawaited(controller.refreshManifest());
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => Consumer(
@@ -2049,11 +2136,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                 children: [
                   if (translations.error != null)
                     MaterialBanner(
-                      content: Text(
-                        defaultTranslationManifestUrl.isEmpty
-                            ? catalog.text('languages.notConfigured')
-                            : translations.error!,
-                      ),
+                      content: Text(translations.error!),
                       actions: [
                         TextButton(
                           onPressed: () => controller.refreshManifest(),
@@ -2070,13 +2153,25 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                       child: ListView(
                         children: [
                           for (final language in supportedLanguages)
-                            ListTile(
-                              onTap: () =>
-                                  controller.setLocaleTag(language.code),
-                              leading: const Icon(Icons.translate),
-                              title: Text(language.nativeName),
-                              subtitle: Text(catalog.text('languages.builtIn')),
-                              trailing: Radio<String>(value: language.code),
+                            if (!available.any(
+                              (item) => item.locale == language.code,
+                            ))
+                              ListTile(
+                                onTap: () =>
+                                    controller.setLocaleTag(language.code),
+                                leading: const Icon(Icons.translate),
+                                title: Text(language.nativeName),
+                                subtitle: Text(
+                                  catalog.text('languages.builtIn'),
+                                ),
+                                trailing: Radio<String>(value: language.code),
+                              ),
+                          if (!translations.syncing &&
+                              translations.error == null &&
+                              available.isEmpty)
+                            Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Text(catalog.text('languages.empty')),
                             ),
                           for (final package in translations.installed.values)
                             if (!supportedLanguages.any(
@@ -2107,23 +2202,23 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                     : null,
                               ),
                           for (final language in available)
-                            if (!supportedLanguages.any(
-                              (builtIn) => builtIn.code == language.locale,
-                            ))
-                              _LanguagePackTile(
-                                language: language,
-                                installed:
-                                    translations.installed[language.locale],
-                                active:
-                                    translations.catalog.locale ==
-                                    language.locale,
-                                catalog: catalog,
-                                onInstall: () => controller.install(language),
-                                onRemove: () =>
-                                    controller.remove(language.locale),
-                                onSelect: () =>
-                                    controller.setLocaleTag(language.locale),
+                            _LanguagePackTile(
+                              language: language,
+                              installed:
+                                  translations.installed[language.locale],
+                              active:
+                                  translations.locale.toLanguageTag() ==
+                                  language.locale,
+                              builtIn: supportedLanguages.any(
+                                (item) => item.code == language.locale,
                               ),
+                              catalog: catalog,
+                              onInstall: () => controller.install(language),
+                              onRemove: () =>
+                                  controller.remove(language.locale),
+                              onSelect: () =>
+                                  controller.setLocaleTag(language.locale),
+                            ),
                         ],
                       ),
                     ),
@@ -2466,6 +2561,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   }
 
   Future<void> _syncRecentProjectsToNativeMenu() async {
+    if (kIsWeb) return;
     try {
       await _menuChannel.invokeMethod<void>('setRecentProjects', {
         'items': _recentProjects
@@ -2670,9 +2766,9 @@ class _AppleSettingsDialogState extends ConsumerState<_AppleSettingsDialog> {
                   ),
                 ],
               ),
-              Positioned(
+              PositionedDirectional(
                 top: 8,
-                right: 12,
+                end: 12,
                 child: IconButton(
                   key: const ValueKey<String>('settings-close'),
                   tooltip: _text('Einstellungen schließen', 'Close settings'),
@@ -3181,17 +3277,7 @@ class _WorkshopWorkspaceViewState
               catalog: catalog,
               authoring: authoring,
               showClose: adminPanelBuilder == null,
-              languageChoices: <SupportedLanguage>[
-                ...supportedLanguages,
-                for (final package in translationState.installed.values)
-                  if (!supportedLanguages.any(
-                    (language) => language.code == package.locale,
-                  ))
-                    SupportedLanguage(
-                      package.locale,
-                      translationNativeName(package.locale),
-                    ),
-              ],
+              languageChoices: translationState.languageChoices,
               localeCode: translationState.locale.toLanguageTag(),
               onLocale: (code) => ref
                   .read(translationControllerProvider.notifier)
@@ -3287,7 +3373,7 @@ class _WorkshopWorkspaceViewState
                                     : (layout.highRefreshMode ? 240 : 300),
                               ),
                               curve: Curves.easeOutQuart,
-                              alignment: Alignment.centerLeft,
+                              alignment: AlignmentDirectional.centerStart,
                               clipBehavior: Clip.hardEdge,
                               child: _Palette(
                                 key: ValueKey<String>(
@@ -3321,7 +3407,11 @@ class _WorkshopWorkspaceViewState
                               value: layout.paletteWidth,
                               resetValue: 250,
                               axis: _ResizeAxis.horizontal,
-                              deltaMultiplier: 1,
+                              deltaMultiplier:
+                                  Directionality.of(context) ==
+                                      TextDirection.rtl
+                                  ? -1
+                                  : 1,
                               minValue: 200,
                               maxValue: 520,
                               highRefreshMode: layout.highRefreshMode,
@@ -3333,10 +3423,10 @@ class _WorkshopWorkspaceViewState
                             Expanded(
                               child: Stack(
                                 children: [
-                                  Positioned(
+                                  PositionedDirectional(
                                     top: 0,
-                                    left: 0,
-                                    right: workspaceRightInset,
+                                    start: 0,
+                                    end: workspaceRightInset,
                                     bottom: 0,
                                     child: Column(
                                       children: [
@@ -3443,6 +3533,9 @@ class _WorkshopWorkspaceViewState
                                           ),
                                         Expanded(
                                           child: _WorkspaceCanvas(
+                                            key: const ValueKey(
+                                              'workshop-workspace-canvas',
+                                            ),
                                             focusNode: _workspaceFocus,
                                             transform: _transform,
                                             paletteWidth: 72.0 + paletteWidth,
@@ -4962,7 +5055,9 @@ class _TopBar extends StatelessWidget {
     required this.languageChoices,
     required this.localeCode,
     required this.onLocale,
+    required this.onManageLanguages,
     required this.onPickDb,
+    this.mountedDatabaseName,
     required this.canBrowseDb,
     required this.onBrowseDb,
     required this.onExecuteGuarded,
@@ -4982,7 +5077,9 @@ class _TopBar extends StatelessWidget {
   final List<SupportedLanguage> languageChoices;
   final String localeCode;
   final ValueChanged<String> onLocale;
+  final VoidCallback onManageLanguages;
   final VoidCallback onPickDb;
+  final String? mountedDatabaseName;
   final bool canBrowseDb;
   final VoidCallback onBrowseDb;
   final VoidCallback onExecuteGuarded;
@@ -4999,11 +5096,10 @@ class _TopBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final localeCode = Localizations.localeOf(context).languageCode;
     final workbenchColors = NodeQlWorkbenchColors.of(context);
     final surfaceStyle = NodeQlSurfaceStyle.of(context);
     return Container(
-      height: 68,
+      height: _workbenchToolbarHeight,
       padding: const EdgeInsets.symmetric(horizontal: NodeQlDesign.space4),
       decoration: BoxDecoration(
         color: workbenchColors.topBar,
@@ -5042,18 +5138,35 @@ class _TopBar extends StatelessWidget {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        NodeQlBrutalPressable(
-                          child: OutlinedButton.icon(
-                            onPressed: onPickDb,
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: workbenchColors.topBarForeground,
-                              side: BorderSide(
-                                color: workbenchColors.border,
-                                width: surfaceStyle.borderWidth,
+                        Tooltip(
+                          message: catalog.text('toolbar.mountDatabase'),
+                          child: NodeQlBrutalPressable(
+                            child: OutlinedButton.icon(
+                              onPressed: onPickDb,
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor:
+                                    workbenchColors.topBarForeground,
+                                side: BorderSide(
+                                  color: workbenchColors.border,
+                                  width: surfaceStyle.borderWidth,
+                                ),
+                              ),
+                              icon: const Icon(
+                                Icons.storage_outlined,
+                                size: 18,
+                              ),
+                              label: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 160,
+                                ),
+                                child: Text(
+                                  mountedDatabaseName ??
+                                      catalog.text('toolbar.mountDatabase'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
                             ),
-                            icon: const Icon(Icons.storage_outlined, size: 18),
-                            label: Text(catalog.text('toolbar.mountDatabase')),
                           ),
                         ),
                         const SizedBox(width: NodeQlDesign.space2),
@@ -5141,34 +5254,48 @@ class _TopBar extends StatelessWidget {
                         onModeChanged(selection.first),
                   ),
                   const SizedBox(width: NodeQlDesign.space2),
-                  DropdownButton<String>(
-                    value: localeCode,
-                    dropdownColor: workbenchColors.panelElevated,
-                    iconEnabledColor: workbenchColors.topBarForeground,
-                    underline: const SizedBox.shrink(),
-                    style: TextStyle(color: workbenchColors.topBarForeground),
-                    items: languageChoices
-                        .map(
-                          (l) => DropdownMenuItem(
-                            value: l.code,
-                            child: Text(
-                              l.nativeName,
-                              style: TextStyle(
-                                color: workbenchColors.topBarForeground,
-                              ),
-                            ),
-                          ),
-                        )
-                        .toList(),
-                    onChanged: (v) {
-                      if (v != null) onLocale(v);
-                    },
-                  ),
                 ],
               ),
             ),
           ),
           const SizedBox(width: NodeQlDesign.space2),
+          Row(
+            key: const ValueKey('toolbar-language-controls'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButton<String>(
+                key: const ValueKey('toolbar-language-selector'),
+                value: localeCode,
+                dropdownColor: workbenchColors.panelElevated,
+                iconEnabledColor: workbenchColors.topBarForeground,
+                underline: const SizedBox.shrink(),
+                style: TextStyle(color: workbenchColors.topBarForeground),
+                items: languageChoices
+                    .map(
+                      (l) => DropdownMenuItem(
+                        value: l.code,
+                        child: Text(
+                          l.nativeName,
+                          style: TextStyle(
+                            color: workbenchColors.topBarForeground,
+                          ),
+                        ),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (v) {
+                  if (v != null) onLocale(v);
+                },
+              ),
+              IconButton(
+                key: const ValueKey('toolbar-manage-languages'),
+                tooltip: catalog.text('languages.title'),
+                color: workbenchColors.topBarForeground,
+                onPressed: onManageLanguages,
+                icon: const Icon(Icons.download_outlined),
+              ),
+            ],
+          ),
           IconButton(
             key: const ValueKey<String>('open-onboarding'),
             onPressed: onOnboarding,
@@ -5222,6 +5349,7 @@ class _LanguagePackTile extends StatelessWidget {
     required this.onInstall,
     required this.onRemove,
     required this.onSelect,
+    this.builtIn = false,
   });
 
   final TranslationLanguage language;
@@ -5231,6 +5359,7 @@ class _LanguagePackTile extends StatelessWidget {
   final VoidCallback onInstall;
   final VoidCallback onRemove;
   final VoidCallback onSelect;
+  final bool builtIn;
 
   @override
   Widget build(BuildContext context) {
@@ -5252,7 +5381,7 @@ class _LanguagePackTile extends StatelessWidget {
                 'revision': installed!.revision,
               }),
       ),
-      onTap: installed == null ? null : onSelect,
+      onTap: installed == null && !builtIn ? null : onSelect,
       trailing: Wrap(
         spacing: 4,
         crossAxisAlignment: WrapCrossAlignment.center,
@@ -6657,13 +6786,13 @@ class _PaletteCard extends StatelessWidget {
                         width: width,
                         height: blockHeight,
                         child: FittedBox(
-                          alignment: Alignment.centerLeft,
+                          alignment: AlignmentDirectional.centerStart,
                           fit: BoxFit.scaleDown,
                           child: block,
                         ),
                       ),
-                      Positioned(
-                        right: 6,
+                      PositionedDirectional(
+                        end: 6,
                         top: 6,
                         child: Tooltip(
                           message: description,
@@ -6737,10 +6866,111 @@ class _PaletteCard extends StatelessWidget {
 
 const _workspaceTabsHeight = 52.0;
 
-class _WorkspaceTabsBar extends ConsumerWidget {
-  const _WorkspaceTabsBar({required this.catalog});
+class _WorkspaceTabsBar extends ConsumerStatefulWidget {
+  const _WorkspaceTabsBar({required this.catalog, this.onWorkspaceSelected});
 
   final TranslationCatalog catalog;
+  final VoidCallback? onWorkspaceSelected;
+
+  @override
+  ConsumerState<_WorkspaceTabsBar> createState() => _WorkspaceTabsBarState();
+}
+
+class _WorkspaceTabsBarState extends ConsumerState<_WorkspaceTabsBar> {
+  static const _swipeDistance = 36.0;
+  static const _scrollGestureGap = Duration(milliseconds: 160);
+
+  final _tabKeys = <String, GlobalKey>{};
+  Timer? _scrollGestureEnd;
+  double _scrollDistance = 0;
+  bool _scrollSwitchedTab = false;
+  double _touchDistance = 0;
+  Offset _trackpadPan = Offset.zero;
+  bool _trackpadIsPan = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _revealActiveTab();
+  }
+
+  @override
+  void dispose() {
+    _scrollGestureEnd?.cancel();
+    super.dispose();
+  }
+
+  void _revealActiveTab() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final id = ref.read(workspaceTabsProvider).activeTabId;
+      final tabContext = _tabKeys[id]?.currentContext;
+      final tab = tabContext?.findRenderObject();
+      if (tabContext == null || tab == null) return;
+      final scroll = Scrollable.of(tabContext).position;
+      final viewport = RenderAbstractViewport.of(tab);
+      final start = viewport.getOffsetToReveal(tab, 0).offset;
+      final end = viewport.getOffsetToReveal(tab, 1).offset;
+      // Keep fully visible tabs in place. Align oversized tabs at the start.
+      final target = scroll.pixels.clamp(math.min(start, end), start);
+      final offset = target.clamp(
+        scroll.minScrollExtent,
+        scroll.maxScrollExtent,
+      );
+      if (offset != scroll.pixels) scroll.jumpTo(offset.toDouble());
+    });
+  }
+
+  void _switchTab({required bool backwards}) {
+    if (ref.read(workspaceProvider).draggingId != null) return;
+    if (ref
+        .read(workspaceTabsProvider.notifier)
+        .cycleTab(backwards: backwards)) {
+      widget.onWorkspaceSelected?.call();
+    }
+  }
+
+  void _switchForHorizontalScroll(double delta) {
+    final ltr = Directionality.of(context) == TextDirection.ltr;
+    _switchTab(backwards: (delta < 0) == ltr);
+  }
+
+  void _finishSwipe(Offset movement) {
+    if (movement.dx.abs() >= _swipeDistance &&
+        movement.dx.abs() > movement.dy.abs()) {
+      _switchForHorizontalScroll(-movement.dx);
+    }
+  }
+
+  void _handleScroll(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || event.scrollDelta == Offset.zero) {
+      return;
+    }
+    final delta = event.scrollDelta;
+    final horizontal = delta.dx.abs() > delta.dy.abs();
+    if (!horizontal && event.kind == PointerDeviceKind.trackpad) return;
+
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      if (!horizontal) {
+        _switchTab(backwards: delta.dy < 0);
+        return;
+      }
+
+      // Desktop trackpads can also report a series of horizontal scroll events.
+      // Treat the series, including momentum, as a single swipe.
+      _scrollGestureEnd?.cancel();
+      _scrollGestureEnd = Timer(_scrollGestureGap, () {
+        _scrollDistance = 0;
+        _scrollSwitchedTab = false;
+      });
+      if (_scrollSwitchedTab) return;
+      _scrollDistance += delta.dx;
+      if (_scrollDistance.abs() >= _swipeDistance) {
+        _scrollSwitchedTab = true;
+        _switchForHorizontalScroll(_scrollDistance);
+      }
+    });
+  }
 
   Future<void> _renameTab(
     BuildContext context,
@@ -6749,8 +6979,10 @@ class _WorkspaceTabsBar extends ConsumerWidget {
   ) async {
     final renamed = await showDialog<String>(
       context: context,
-      builder: (_) =>
-          _RenameWorkspaceTabDialog(catalog: catalog, initialName: tab.name),
+      builder: (_) => _RenameWorkspaceTabDialog(
+        catalog: widget.catalog,
+        initialName: tab.name,
+      ),
     );
     if (renamed != null) controller.renameTab(tab.id, renamed);
   }
@@ -6760,6 +6992,7 @@ class _WorkspaceTabsBar extends ConsumerWidget {
     WorkspaceTab tab,
     WorkspaceTabsController controller,
   ) async {
+    final catalog = widget.catalog;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -6790,16 +7023,24 @@ class _WorkspaceTabsBar extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
+    final catalog = widget.catalog;
+    ref.listen(
+      workspaceTabsProvider.select((state) => state.activeTabId),
+      (_, _) => _revealActiveTab(),
+    );
     final tabsState = ref.watch(workspaceTabsProvider);
     final controller = ref.read(workspaceTabsProvider.notifier);
+    final tabIds = tabsState.tabs.map((tab) => tab.id).toSet();
+    _tabKeys.removeWhere((id, _) => !tabIds.contains(id));
     final colors = NodeQlWorkbenchColors.of(context);
     final surfaceStyle = NodeQlSurfaceStyle.of(context);
     final tabActionRadius = surfaceStyle.innerRadius(
       outerRadius: surfaceStyle.radiusSmall,
       gap: 4,
     );
-    return Container(
+    final tabBar = Container(
+      key: const ValueKey<String>('workspace-tabs-bar'),
       height: _workspaceTabsHeight,
       padding: const EdgeInsets.fromLTRB(8, 6, 6, 6),
       decoration: BoxDecoration(
@@ -6813,20 +7054,61 @@ class _WorkspaceTabsBar extends ConsumerWidget {
       ),
       child: Row(
         children: [
-          Tooltip(
-            message: catalog.text('tabs.executionOrder'),
+          PopupMenuButton<WorkspaceExecutionMode>(
+            key: const ValueKey<String>('workspace-execution-mode'),
+            tooltip:
+                '${catalog.text('tabs.executionMode')}\n'
+                '${catalog.text(tabsState.executionMode == WorkspaceExecutionMode.allTabs ? 'tabs.runAll' : 'tabs.runCurrent')}',
+            initialValue: tabsState.executionMode,
+            onSelected: (mode) {
+              controller.setExecutionMode(mode);
+              widget.onWorkspaceSelected?.call();
+            },
+            itemBuilder: (context) => [
+              for (final mode in WorkspaceExecutionMode.values)
+                CheckedPopupMenuItem<WorkspaceExecutionMode>(
+                  key: ValueKey<String>('workspace-execution-${mode.name}'),
+                  value: mode,
+                  checked: tabsState.executionMode == mode,
+                  child: Text(
+                    catalog.text(
+                      mode == WorkspaceExecutionMode.allTabs
+                          ? 'tabs.runAll'
+                          : 'tabs.runCurrent',
+                    ),
+                  ),
+                ),
+            ],
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              child: Icon(
-                Icons.low_priority_rounded,
-                size: 20,
-                color: colors.muted,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    tabsState.executionMode == WorkspaceExecutionMode.allTabs
+                        ? Icons.low_priority_rounded
+                        : Icons.play_arrow_rounded,
+                    size: 20,
+                    color: colors.muted,
+                  ),
+                  Icon(
+                    Icons.arrow_drop_down_rounded,
+                    size: 18,
+                    color: colors.muted,
+                  ),
+                ],
               ),
             ),
           ),
           Expanded(
             child: ReorderableListView.builder(
               scrollDirection: Axis.horizontal,
+              physics: const NeverScrollableScrollPhysics(),
+              // Tabs have variable widths. Keep their layouts available so a
+              // shortcut can reveal even the last tab when wrapping backwards.
+              scrollCacheExtent: ScrollCacheExtent.pixels(
+                tabsState.tabs.length * 320.0,
+              ),
               buildDefaultDragHandles: false,
               itemCount: tabsState.tabs.length,
               onReorderItem: controller.reorderTabs,
@@ -6844,8 +7126,9 @@ class _WorkspaceTabsBar extends ConsumerWidget {
                 final canDelete = tabsState.tabs.length > 1;
                 return Padding(
                   key: ValueKey<String>('workspace-tab-${tab.id}'),
-                  padding: const EdgeInsets.only(right: 6),
+                  padding: const EdgeInsetsDirectional.only(end: 6),
                   child: Material(
+                    key: _tabKeys.putIfAbsent(tab.id, GlobalKey.new),
                     color: selected
                         ? Theme.of(context).colorScheme.primary
                         : colors.panelElevated,
@@ -6853,13 +7136,19 @@ class _WorkspaceTabsBar extends ConsumerWidget {
                       surfaceStyle.radiusSmall,
                     ),
                     child: InkWell(
-                      onTap: () => controller.selectTab(tab.id),
+                      onTap: () {
+                        controller.selectTab(tab.id);
+                        widget.onWorkspaceSelected?.call();
+                      },
                       borderRadius: BorderRadius.circular(
                         surfaceStyle.radiusSmall,
                       ),
                       child: Container(
                         constraints: const BoxConstraints(minWidth: 116),
-                        padding: const EdgeInsets.only(left: 10, right: 4),
+                        padding: const EdgeInsetsDirectional.only(
+                          start: 10,
+                          end: 4,
+                        ),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(
                             surfaceStyle.radiusSmall,
@@ -7038,15 +7327,42 @@ class _WorkspaceTabsBar extends ConsumerWidget {
           ),
           IconButton(
             key: const ValueKey<String>('workspace-tab-add'),
-            onPressed: () => controller.addTab(
-              name: catalog.text('tabs.defaultName', {
-                'number': '${tabsState.tabs.length + 1}',
-              }),
-            ),
+            onPressed: () {
+              controller.addTab(
+                name: catalog.text('tabs.defaultName', {
+                  'number': '${tabsState.tabs.length + 1}',
+                }),
+              );
+              widget.onWorkspaceSelected?.call();
+            },
             tooltip: catalog.text('tabs.add'),
             icon: const Icon(Icons.add_rounded),
           ),
         ],
+      ),
+    );
+    return Listener(
+      onPointerSignal: _handleScroll,
+      onPointerPanZoomStart: (_) {
+        _trackpadPan = Offset.zero;
+        _trackpadIsPan = true;
+      },
+      onPointerPanZoomUpdate: (event) {
+        _trackpadPan = event.pan;
+        if ((event.scale - 1).abs() > 0.02 || event.rotation.abs() > 0.02) {
+          _trackpadIsPan = false;
+        }
+      },
+      onPointerPanZoomEnd: (_) {
+        if (_trackpadIsPan) _finishSwipe(_trackpadPan);
+      },
+      child: GestureDetector(
+        supportedDevices: const {PointerDeviceKind.touch},
+        dragStartBehavior: DragStartBehavior.down,
+        onHorizontalDragStart: (_) => _touchDistance = 0,
+        onHorizontalDragUpdate: (details) => _touchDistance += details.delta.dx,
+        onHorizontalDragEnd: (_) => _finishSwipe(Offset(_touchDistance, 0)),
+        child: tabBar,
       ),
     );
   }
@@ -7152,6 +7468,21 @@ class _WorkspaceCanvas extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final controller = ref.read(workspaceProvider.notifier);
+    void refreshRenderedLayout(Object? _, Object? _) {
+      // Node sizes depend on the translated label and the chosen SQL mode.
+      // Reconnect the chain after this frame has replaced the stored metrics.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted) controller.applyRenderMetricsToLayout();
+      });
+    }
+
+    ref.listen(
+      translationControllerProvider.select(
+        (state) => (state.locale, state.installed, state.catalog.direction),
+      ),
+      refreshRenderedLayout,
+    );
+    ref.listen(sqlModeProvider, refreshRenderedLayout);
     // Structural edits rebuild the list of block elements. Pointer movement is
     // intentionally excluded here: each block subscribes to its own visual
     // state below, so a drag does not rebuild and re-measure every node.
@@ -7190,6 +7521,24 @@ class _WorkspaceCanvas extends ConsumerWidget {
           if (event is! KeyDownEvent) return KeyEventResult.ignored;
           final keyboard = HardwareKeyboard.instance;
           final cmdOrCtrl = keyboard.isMetaPressed || keyboard.isControlPressed;
+          if (cmdOrCtrl &&
+              !keyboard.isShiftPressed &&
+              !keyboard.isAltPressed &&
+              (event.logicalKey == LogicalKeyboardKey.keyC ||
+                  event.logicalKey == LogicalKeyboardKey.keyV)) {
+            final focusContext = FocusManager.instance.primaryFocus?.context;
+            if (focusContext?.widget is EditableText ||
+                focusContext?.findAncestorWidgetOfExactType<EditableText>() !=
+                    null) {
+              return KeyEventResult.ignored;
+            }
+            if (event.logicalKey == LogicalKeyboardKey.keyC) {
+              controller.copySelected();
+            } else {
+              controller.pasteCopiedNodes();
+            }
+            return KeyEventResult.handled;
+          }
           if (cmdOrCtrl &&
               !keyboard.isShiftPressed &&
               event.logicalKey == LogicalKeyboardKey.keyS) {
@@ -7246,6 +7595,7 @@ class _WorkspaceCanvas extends ConsumerWidget {
                     transform: transform,
                     child: RepaintBoundary(
                       child: Stack(
+                        alignment: Alignment.topLeft,
                         clipBehavior: Clip.none,
                         children: [
                           RepaintBoundary(
@@ -8219,8 +8569,14 @@ class _PointerWorkspaceLayerState
           }
           final node = engine.hitNodeAt(world);
           if (node != null) {
-            engine.selectAtWithMode(world);
-            _showNodeContextMenu(event.position);
+            if (!workspace.selectedBlockIds.contains(node.id)) {
+              engine.selectAtWithMode(world);
+            }
+            unawaited(_showNodeContextMenu(event.position, world));
+          } else {
+            unawaited(
+              _showNodeContextMenu(event.position, world, emptySpace: true),
+            );
           }
           _secondaryPending = false;
           _secondaryDownWorld = null;
@@ -8330,10 +8686,14 @@ class _PointerWorkspaceLayerState
     );
   }
 
-  Future<void> _showNodeContextMenu(Offset globalPosition) async {
+  Future<void> _showNodeContextMenu(
+    Offset globalPosition,
+    Offset worldPosition, {
+    bool emptySpace = false,
+  }) async {
     final catalog = ref.read(translationControllerProvider).catalog;
     final engine = ref.read(workspaceProvider.notifier);
-    final selectedId = ref.read(workspaceProvider).selectedBlockId;
+    final selectedId = emptySpace ? null : engine.hitNodeAt(worldPosition)?.id;
     final hasColumnSource =
         selectedId != null && engine.columnSourceForNode(selectedId) != null;
     final overlay =
@@ -8348,18 +8708,39 @@ class _PointerWorkspaceLayerState
       position: position,
       color: NodeQlWorkbenchColors.of(context).panelElevated,
       items: [
+        if (!emptySpace)
+          PopupMenuItem<String>(
+            value: 'copy',
+            child: Text(catalog.text('workspace.copy')),
+          ),
+        PopupMenuItem<String>(
+          value: 'paste',
+          enabled: engine.canPasteNodes,
+          child: Text(catalog.text('workspace.paste')),
+        ),
         if (hasColumnSource)
           PopupMenuItem<String>(
             value: 'disconnect-column-source',
             child: Text(catalog.text('workspace.disconnectColumns')),
           ),
-        PopupMenuItem<String>(
-          value: 'delete',
-          child: Text(catalog.text('workspace.delete')),
-        ),
+        if (!emptySpace)
+          PopupMenuItem<String>(
+            value: 'delete',
+            child: Text(catalog.text('workspace.delete')),
+          ),
       ],
     );
     if (!mounted || action == null) return;
+    if (action == 'copy') {
+      engine.copySelected();
+      widget.focusNode.requestFocus();
+      return;
+    }
+    if (action == 'paste') {
+      engine.pasteCopiedNodes(position: worldPosition);
+      widget.focusNode.requestFocus();
+      return;
+    }
     if (action == 'disconnect-column-source' && selectedId != null) {
       engine.disconnectColumnSource(selectedId);
       return;
@@ -8575,6 +8956,7 @@ class _NodeView extends ConsumerWidget {
                         _lineOffsetForNode(visualKind, run.offset.dy),
                     child: Text(
                       run.text,
+                      textDirection: TextDirection.ltr,
                       maxLines: 1,
                       overflow: TextOverflow.visible,
                       softWrap: false,
@@ -8699,6 +9081,7 @@ class _NodeView extends ConsumerWidget {
                       ? strings.joinChooseTable
                       : strings.joinChooseColumn)
                 : display,
+            isUnselected: isPlaceholder,
             reporter: reporter,
             rect: Rect.fromLTWH(0, 0, width, key == 'table' ? 26 : 30),
           ),
@@ -8787,15 +9170,17 @@ class _NodeView extends ConsumerWidget {
     required String localeCode,
     required SqlAbstractionMode mode,
   }) {
-    final acceptsReporter = slotAcceptsReporter(slot.rawKey, slot.inputKey);
+    final acceptsDataType = slotAcceptsReporterType(
+      slot.rawKey,
+      slot.inputKey,
+      BlockType.sqlText,
+    );
     return DragTarget<_PaletteDragData>(
-      onWillAcceptWithDetails: (details) =>
-          acceptsReporter &&
-          slotAcceptsReporterType(
-            slot.rawKey,
-            slot.inputKey,
-            details.data.type,
-          ),
+      onWillAcceptWithDetails: (details) => slotAcceptsReporterType(
+        slot.rawKey,
+        slot.inputKey,
+        details.data.type,
+      ),
       onAcceptWithDetails: (details) {
         final reporter = slot.reporter;
         final nestedKey = reporter == null
@@ -8893,6 +9278,8 @@ class _NodeView extends ConsumerWidget {
                   decoration: BoxDecoration(
                     color: highlighted
                         ? const Color(0xFF38BDF8)
+                        : acceptsDataType && slot.isUnselected
+                        ? _sqlColorForType(BlockType.sqlText)
                         : Colors.white.withValues(alpha: 0.22),
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(
@@ -8906,6 +9293,7 @@ class _NodeView extends ConsumerWidget {
                   ),
                   child: Text(
                     slot.display,
+                    textDirection: TextDirection.ltr,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -9420,12 +9808,9 @@ class _NodeView extends ConsumerWidget {
       final rawKey = token.substring(1, token.length - 1).trim();
       final inputKey = sqlInputKey(rawKey);
       x += _slotLeadingGap(before, inputKey);
-      final display = _slotDisplay(
-        values[inputKey] ?? _functionArgumentValue(values, inputKey),
-        rawKey,
-        localeCode,
-        mode,
-      );
+      final value =
+          values[inputKey] ?? _functionArgumentValue(values, inputKey);
+      final display = _slotDisplay(value, rawKey, localeCode, mode);
       final reporter = reporterForInput(node, inputKey);
       final slotWidth = _slotWidthForContent(
         display,
@@ -9442,6 +9827,12 @@ class _NodeView extends ConsumerWidget {
             rawKey: rawKey,
             inputKey: inputKey,
             display: display,
+            isUnselected: switch (value) {
+              null => true,
+              String text => text.trim().isEmpty,
+              List items => items.isEmpty,
+              _ => false,
+            },
             reporter: reporter,
             rect: Rect.fromLTWH(
               x,
@@ -9857,14 +10248,17 @@ class _NodeView extends ConsumerWidget {
     }
     if (mappedKey == 'columns') {
       final linkedSource = engine.columnSourceForNode(node.id);
+      final joined = _joinedSelectOptions(node, runtime);
       final selectedTable = linkedSource == null
           ? '${node.inputs['table'] ?? engine.contextTableForNode(node.id) ?? ''}'
           : engine.contextTableForNode(node.id) ?? '';
       final picked = await _pickColumnsDialog(
         context: context,
-        columns: _availableColumns(node, runtime, engine),
+        columns: joined?.columns ?? _availableColumns(node, runtime, engine),
+        baseColumnReferences: joined?.baseReferences ?? const {},
         currentValue: '${node.inputs[mappedKey] ?? '*'}',
         selectedTable: selectedTable,
+        hasJoins: joined != null,
         localeCode: localeCode,
       );
       if (picked != null) {
@@ -10399,6 +10793,8 @@ class _NodeView extends ConsumerWidget {
     SqlRuntimeState runtime,
     WorkspaceController engine,
   ) {
+    final joined = _joinedSelectOptions(node, runtime);
+    if (joined != null) return joined.columns;
     final linkedSource = engine.columnSourceForNode(node.id);
     if (linkedSource != null) {
       final linkedColumns = engine.outputColumnsForNode(linkedSource.id);
@@ -10414,12 +10810,6 @@ class _NodeView extends ConsumerWidget {
               ? engine.contextTableForNode(node.id) ?? ''
               : configuredTable)
         : engine.contextTableForNode(node.id) ?? '';
-    if (_selectHasJoinedSource(node)) {
-      return _qualifiedColumnsForTable(
-        runtime,
-        _selectSourceWithAlias(node, selectedTable),
-      );
-    }
     final schema = runtime.schemas.where((s) => s.name == selectedTable);
     return schema.isEmpty
         ? runtime.schemas
@@ -10429,16 +10819,66 @@ class _NodeView extends ConsumerWidget {
         : schema.first.columns;
   }
 
-  bool _selectHasJoinedSource(BlockNode node) {
-    if (node.type != BlockType.sqlSelect) return false;
-    final seen = <String>{node.id};
-    BlockNode? current = node.next;
-    while (current != null && seen.add(current.id)) {
-      if (isJoinType(current.type)) return true;
-      current = current.next;
-    }
-    return false;
+  ({List<String> columns, Map<String, String> baseReferences})?
+  _joinedSelectOptions(BlockNode select, SqlRuntimeState runtime) {
+    final joins = selectJoinNodes(select).toList(growable: false);
+    if (joins.isEmpty) return null;
+
+    final baseReferences = _projectionColumnReferences(
+      selectSourceNode(select),
+      runtime,
+    );
+    return (
+      columns: <String>{
+        ...baseReferences.values,
+        for (final join in joins)
+          ..._projectionColumnReferences(join, runtime).values,
+      }.toList(growable: false),
+      baseReferences: baseReferences,
+    );
   }
+
+  Map<String, String> _projectionColumnReferences(
+    BlockNode source,
+    SqlRuntimeState runtime,
+  ) {
+    final input = '${source.inputs['table'] ?? ''}'.trim();
+    final reference = _projectionTablePattern.firstMatch(input);
+    if (reference == null) return const {};
+    final table = reference.group(1)!;
+    final name = switch (table[0]) {
+      '"' => table.substring(1, table.length - 1).replaceAll('""', '"'),
+      '`' => table.substring(1, table.length - 1).replaceAll('``', '`'),
+      '[' => table.substring(1, table.length - 1),
+      _ => table,
+    };
+    final schema = runtime.schemas
+        .where((schema) => schema.name.toLowerCase() == name.toLowerCase())
+        .firstOrNull;
+    if (schema == null) return const {};
+
+    final alias = '${source.inputs['table_alias'] ?? ''}'.trim();
+    final qualifier = alias.isNotEmpty
+        ? _projectionIdentifier(alias)
+        : reference.group(2) ??
+              (joinTypeForNode(source) == 'SELF' ? 't2' : table);
+    return {
+      for (final column in schema.columns)
+        column.toLowerCase(): '$qualifier.${_projectionIdentifier(column)}',
+    };
+  }
+
+  static const _sqlIdentifierToken =
+      r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)';
+  static final _projectionTablePattern = RegExp(
+    '^(?:$_sqlIdentifierToken\\s*\\.\\s*)?($_sqlIdentifierToken)(?:\\s+(?:AS\\s+)?($_sqlIdentifierToken))?\$',
+    caseSensitive: false,
+  );
+
+  String _projectionIdentifier(String value) =>
+      RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(value)
+      ? value
+      : '"${value.replaceAll('"', '""')}"';
 
   String _selectSourceWithAlias(BlockNode node, String source) {
     final alias = '${node.inputs['table_alias'] ?? ''}'.trim();
@@ -10527,8 +10967,10 @@ class _NodeView extends ConsumerWidget {
   Future<String?> _pickColumnsDialog({
     required BuildContext context,
     required List<String> columns,
+    required Map<String, String> baseColumnReferences,
     required String currentValue,
     required String selectedTable,
+    required bool hasJoins,
     required String localeCode,
   }) {
     final catalog = translationCatalogOf(context);
@@ -10542,19 +10984,24 @@ class _NodeView extends ConsumerWidget {
         r"^datetime\(\s*(.+?)\s*,\s*'unixepoch'\s*\)$",
         caseSensitive: false,
       ).firstMatch(parts.expression);
-      final column = dateTimeMatch?.group(1)?.trim() ?? parts.expression;
+      final expression = dateTimeMatch?.group(1)?.trim() ?? parts.expression;
+      final column =
+          baseColumnReferences[expression.toLowerCase()] ?? expression;
       if (column.isEmpty) continue;
       selectedColumns.add(column);
       aliases[column] = parts.alias;
       if (dateTimeMatch != null) dateTimeColumns.add(column);
     }
+    final options = <String>{...columns, ...selectedColumns};
 
     return showDialog<String>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
           title: Text(
-            catalog.text('editor.chooseColumn', {'table': selectedTable}),
+            hasJoins
+                ? catalog.text('editor.chooseResultColumns')
+                : catalog.text('editor.chooseColumn', {'table': selectedTable}),
           ),
           content: SizedBox(
             width: 440,
@@ -10584,8 +11031,8 @@ class _NodeView extends ConsumerWidget {
                     });
                   },
                 ),
-                if (columns.isNotEmpty) const Divider(height: 1),
-                for (final column in columns)
+                if (options.isNotEmpty) const Divider(height: 1),
+                for (final column in options)
                   Column(
                     children: [
                       CheckboxListTile(
@@ -10596,11 +11043,12 @@ class _NodeView extends ConsumerWidget {
                               ? Icons.label_rounded
                               : Icons.label_outline_rounded,
                         ),
-                        onChanged: selectAll
+                        onChanged: selectAll && !hasJoins
                             ? null
                             : (selected) {
                                 setDialogState(() {
                                   if (selected == true) {
+                                    selectAll = false;
                                     selectedColumns.add(column);
                                   } else {
                                     selectedColumns.remove(column);
@@ -10662,7 +11110,7 @@ class _NodeView extends ConsumerWidget {
                         ),
                     ],
                   ),
-                if (columns.isEmpty)
+                if (options.isEmpty)
                   Padding(
                     padding: const EdgeInsets.all(16),
                     child: Text(catalog.text('editor.noSchemaOptions')),
@@ -10680,7 +11128,7 @@ class _NodeView extends ConsumerWidget {
                   ? () => Navigator.of(context).pop(
                       selectAll
                           ? '*'
-                          : columns
+                          : options
                                 .where(selectedColumns.contains)
                                 .map(
                                   (column) => _projectionWithAlias(
@@ -11305,11 +11753,9 @@ class _NodeView extends ConsumerWidget {
   }
 
   List<String> _selectedColumns(String source) {
-    return source
-        .split(',')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty && e != '*')
-        .toList(growable: false);
+    return splitSqlProjectionList(
+      source,
+    ).where((e) => e != '*').toList(growable: false);
   }
 
   String _removeSelectedColumn(String current, String removeColumn) {
@@ -11330,6 +11776,7 @@ class _InlineSlotRect {
     required this.rawKey,
     required this.inputKey,
     required this.display,
+    required this.isUnselected,
     required this.reporter,
     required this.rect,
   });
@@ -11337,6 +11784,7 @@ class _InlineSlotRect {
   final String rawKey;
   final String inputKey;
   final String display;
+  final bool isUnselected;
   final BlockNode? reporter;
   final Rect rect;
 }
@@ -12381,7 +12829,7 @@ String _runtimePanelLayoutLabel(
     RuntimePanelLayoutMode.previewBottom =>
       german ? 'Output Preview unten' : 'Output preview at bottom',
     RuntimePanelLayoutMode.rightSplit =>
-      german ? 'Rechts: zwei Reihen' : 'Right: two rows',
+      german ? 'Seitlich: zwei Reihen' : 'Side panel: two rows',
   };
 }
 
@@ -12495,11 +12943,12 @@ class _FloatingRuntimeWindowsState
     final maxWidth = math.max(1.0, bounds.width - 240.0);
     final minWidth = math.min(260.0, maxWidth);
     final current = _pendingRuntimeWidth ?? layout.runtimeWidth;
-    _pendingRuntimeWidth = (current - delta.dx)
+    final direction = Directionality.of(context) == TextDirection.rtl ? -1 : 1;
+    _pendingRuntimeWidth = (current - delta.dx * direction)
         .clamp(minWidth, math.min(720.0, maxWidth))
         .toDouble();
     _updateResizeGhost(
-      physicalDelta: current - _pendingRuntimeWidth!,
+      physicalDelta: (current - _pendingRuntimeWidth!) * direction,
       label: '${_pendingRuntimeWidth!.round()} px',
     );
   }
@@ -12538,7 +12987,12 @@ class _FloatingRuntimeWindowsState
     if (renderBox is! RenderBox || overlayBox is! RenderBox) return;
 
     final localOrigin = axis == _ResizeAxis.horizontal
-        ? Offset(rect.left, rect.top)
+        ? Offset(
+            Directionality.of(context) == TextDirection.rtl
+                ? rect.right - 3
+                : rect.left,
+            rect.top,
+          )
         : Offset(rect.left, rect.top);
     _resizeGhostOrigin = renderBox.localToGlobal(
       localOrigin,
@@ -12849,7 +13303,7 @@ class _FloatingRuntimeWindowsState
     );
     final fullBottom = Rect.fromLTWH(0, lowerTop, width, bottomHeight);
 
-    return switch (mode) {
+    final panels = switch (mode) {
       RuntimePanelLayoutMode.commandBottom => (fullBottom, upperRight),
       RuntimePanelLayoutMode.previewBottom => (upperRight, fullBottom),
       RuntimePanelLayoutMode.rightSplit => () {
@@ -12874,6 +13328,10 @@ class _FloatingRuntimeWindowsState
         );
       }(),
     };
+    if (Directionality.of(context) != TextDirection.rtl) return panels;
+    Rect mirror(Rect rect) =>
+        Rect.fromLTWH(width - rect.right, rect.top, rect.width, rect.height);
+    return (mirror(panels.$1), mirror(panels.$2));
   }
 
   Rect _dragGhostRect({
@@ -13029,7 +13487,7 @@ class _RuntimeWindowResizeHandleState
             height: horizontal ? double.infinity : 8,
             child: Align(
               alignment: horizontal
-                  ? Alignment.centerLeft
+                  ? AlignmentDirectional.centerStart
                   : Alignment.topCenter,
               child: indicator,
             ),
@@ -13108,7 +13566,10 @@ class _FloatingRuntimeWindow extends StatelessWidget {
                       onPanCancel: onHeaderDragCancel,
                       child: Container(
                         height: 38,
-                        padding: const EdgeInsets.only(left: 12, right: 4),
+                        padding: const EdgeInsetsDirectional.only(
+                          start: 12,
+                          end: 4,
+                        ),
                         decoration: BoxDecoration(
                           color: colors.panelElevated,
                           border: Border(
@@ -13153,9 +13614,9 @@ class _FloatingRuntimeWindow extends StatelessWidget {
                   ),
                 ),
               if (onLeftResizeUpdate != null)
-                Positioned(
+                PositionedDirectional(
                   top: 0,
-                  left: 0,
+                  start: 0,
                   bottom: 0,
                   child: _RuntimeWindowResizeHandle(
                     axis: _ResizeAxis.horizontal,
@@ -13284,6 +13745,7 @@ class _SqlCommandOutputWindowState extends State<_SqlCommandOutputWindow> {
               widget.sql.isEmpty
                   ? widget.catalog.text('runtime.sqlOutput')
                   : widget.sql,
+              textDirection: widget.sql.isEmpty ? null : TextDirection.ltr,
               style: TextStyle(
                 fontFamily: 'monospace',
                 color: colors.sqlText,

@@ -17,6 +17,7 @@ import 'package:nodeql/features/tutorial/tutorial_controller.dart';
 import 'package:nodeql/features/tutorial/learning_path_authoring.dart';
 import 'package:nodeql/features/tutorial/learning_path_timeline.dart';
 import 'package:nodeql/features/onboarding/onboarding_launch_controller.dart';
+import 'package:nodeql/features/onboarding/onboarding_flow.dart';
 import 'package:nodeql/features/workbench/presentation/engine/plugin_registry.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_mode.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_compiler.dart';
@@ -24,6 +25,7 @@ import 'package:nodeql/features/workbench/presentation/engine/sql_runtime.dart';
 import 'package:nodeql/features/workbench/presentation/engine/workspace_engine.dart';
 import 'package:nodeql/features/workbench/presentation/engine/workspace_tabs.dart';
 import 'package:nodeql/features/workbench/presentation/workbench_page.dart';
+import 'package:nodeql/features/workbench/presentation/workbench_layout_controller.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/block_shape_painter.dart';
 import 'package:nodeql/localization/translation_catalog.dart';
 import 'package:nodeql/localization/translation_models.dart';
@@ -1087,6 +1089,450 @@ void main() {
     expect(find.byKey(const ValueKey<String>('run-sqlite')), findsNothing);
   });
 
+  testWidgets(
+    'execution selector sends all tabs or only the current tab to SQLite',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1400, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final runtime = _RecordingSqlRuntimeController();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            translationControllerProvider.overrideWith(
+              (_) => _ReadyTranslationController(),
+            ),
+            pluginPaletteProvider.overrideWith(
+              (_) => _ReadyPluginPaletteController(),
+            ),
+            onboardingLaunchProvider.overrideWith(
+              (_) => _SeenOnboardingLaunchController(),
+            ),
+            sqlRuntimeProvider.overrideWith((_) => runtime),
+          ],
+          child: const NodeQlApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(WorkbenchPage)),
+      );
+      final workspace = container.read(workspaceProvider.notifier)
+        ..resetWithRoot();
+      final tabs = container.read(workspaceTabsProvider.notifier);
+      workspace.addTemplate(
+        BlockType.sqlSelect,
+        workspace.suggestedTemplatePosition(BlockType.sqlSelect),
+        defaults: {'table': 'first_table', 'columns': '*'},
+      );
+      tabs.addTab();
+      workspace.addTemplate(
+        BlockType.sqlSelect,
+        workspace.suggestedTemplatePosition(BlockType.sqlSelect),
+        defaults: {'table': 'second_table', 'columns': '*'},
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey<String>('run-sqlite')));
+      await tester.pump();
+      expect(
+        runtime.executedSql.last,
+        'SELECT * FROM first_table;\nSELECT * FROM second_table;',
+      );
+      final selector = find.byKey(
+        const ValueKey<String>('workspace-execution-mode'),
+      );
+      await tester.tap(selector);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey<String>('workspace-execution-activeTab')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<PopupMenuButton<WorkspaceExecutionMode>>(selector)
+            .initialValue,
+        WorkspaceExecutionMode.activeTab,
+      );
+      await tester.tap(find.byKey(const ValueKey<String>('run-sqlite')));
+      await tester.pump();
+      expect(runtime.executedSql.last, 'SELECT * FROM second_table;');
+      final firstTab = find.byKey(
+        const ValueKey<String>('workspace-tab-query_1'),
+      );
+      await tester.tapAt(tester.getTopLeft(firstTab) + const Offset(25, 20));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey<String>('run-sqlite')));
+      await tester.pump();
+      expect(runtime.executedSql.last, 'SELECT * FROM first_table;');
+      await tester.tap(selector);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey<String>('workspace-execution-allTabs')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey<String>('run-sqlite')));
+      await tester.pump();
+      expect(
+        runtime.executedSql.last,
+        'SELECT * FROM first_table;\nSELECT * FROM second_table;',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final modifier in [
+    LogicalKeyboardKey.metaLeft,
+    LogicalKeyboardKey.controlLeft,
+  ]) {
+    testWidgets('copies nodes between query tabs using ${modifier.keyLabel}', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(1400, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            translationControllerProvider.overrideWith(
+              (_) => _ReadyTranslationController(),
+            ),
+            pluginPaletteProvider.overrideWith(
+              (_) => _ReadyPluginPaletteController(),
+            ),
+            onboardingLaunchProvider.overrideWith(
+              (_) => _SeenOnboardingLaunchController(),
+            ),
+          ],
+          child: const NodeQlApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(WorkbenchPage)),
+      );
+      final workspace = container.read(workspaceProvider.notifier)
+        ..resetWithRoot();
+      final select = workspace.addTemplate(
+        BlockType.sqlSelect,
+        workspace.suggestedTemplatePosition(BlockType.sqlSelect),
+        defaults: {'columns': '*', 'table': 'customers'},
+      );
+      await tester.pumpAndSettle();
+      await tester.tapAt(
+        tester.getTopLeft(find.byKey(ValueKey<String>(select.id))) +
+            const Offset(10, 12),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump();
+      expect(workspace.state.selectedBlockIds, {select.id});
+
+      await tester.sendKeyDownEvent(modifier);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(modifier);
+      expect(workspace.canPasteNodes, isTrue);
+      await tester.tap(find.byKey(const ValueKey<String>('workspace-tab-add')));
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(modifier);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(modifier);
+      await tester.pumpAndSettle();
+      final pasted = workspace.state.roots.single.next!;
+      expect(pasted.inputs['table'], 'customers');
+      expect(pasted.id, isNot(select.id));
+      expect(workspace.state.selectedBlockIds, {pasted.id});
+
+      await tester.sendKeyDownEvent(modifier);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+      await tester.sendKeyUpEvent(modifier);
+      await tester.pumpAndSettle();
+      expect(workspace.state.roots.single.next, isNull);
+
+      // Tab buttons must return keyboard focus to the canvas, including when
+      // switching to an existing query rather than adding a new one.
+      final sourceTab = find.byKey(
+        const ValueKey<String>('workspace-tab-query_1'),
+      );
+      await tester.tapAt(tester.getTopLeft(sourceTab) + const Offset(25, 20));
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(modifier);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(modifier);
+      await tester.pumpAndSettle();
+      expect(
+        workspace.allBlocks().where((node) => node.type == BlockType.sqlSelect),
+        hasLength(2),
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('context menu copies a selection and pastes on empty canvas', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1600, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          translationControllerProvider.overrideWith(
+            (_) => _ReadyTranslationController(),
+          ),
+          pluginPaletteProvider.overrideWith(
+            (_) => _ReadyPluginPaletteController(),
+          ),
+          onboardingLaunchProvider.overrideWith(
+            (_) => _SeenOnboardingLaunchController(),
+          ),
+        ],
+        child: const NodeQlApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(WorkbenchPage)),
+    );
+    final workspace = container.read(workspaceProvider.notifier)
+      ..resetWithRoot();
+    final select = workspace.addTemplate(
+      BlockType.sqlSelect,
+      workspace.suggestedTemplatePosition(BlockType.sqlSelect),
+      defaults: {'table': 'customers'},
+    );
+    final where = workspace.addTemplate(
+      BlockType.sqlWhere,
+      workspace.suggestedTemplatePosition(BlockType.sqlWhere),
+    );
+    await tester.pumpAndSettle();
+    await tester.tapAt(
+      tester.getTopLeft(find.byKey(ValueKey<String>(select.id))) +
+          const Offset(10, 12),
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.tapAt(
+      tester.getTopLeft(find.byKey(ValueKey<String>(where.id))) +
+          const Offset(10, 12),
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(workspace.state.selectedBlockIds, {select.id, where.id});
+    await tester.tapAt(
+      tester.getTopLeft(find.byKey(ValueKey<String>(select.id))) +
+          const Offset(10, 12),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+    expect(workspace.state.selectedBlockIds, {select.id, where.id});
+    await tester.tap(find.text('Copy nodes'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey<String>('workspace-tab-add')));
+    await tester.pumpAndSettle();
+    workspace.zoomAt(Offset.zero, 0.8);
+    workspace.panBy(const Offset(-25, 30));
+    await tester.pump();
+    final canvas = find.byKey(const ValueKey<String>('workspace-canvas'));
+    const localPosition = Offset(460, 340);
+    final expectedPosition =
+        (localPosition - workspace.state.pan) / workspace.state.scale;
+    await tester.tapAt(
+      tester.getTopLeft(canvas) + localPosition,
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Paste nodes'));
+    await tester.pumpAndSettle();
+    final copied = workspace.allBlocks().firstWhere(
+      (node) => node.type == BlockType.sqlSelect,
+    );
+    expect(copied.position, expectedPosition);
+    expect(copied.next!.type, BlockType.sqlWhere);
+    expect(workspace.state.selectedBlockIds, {copied.id, copied.next!.id});
+
+    // Text fields continue to use the system clipboard without pasting nodes.
+    final activeTabId = container.read(workspaceTabsProvider).activeTabId;
+    await tester.tap(
+      find.byKey(ValueKey<String>('workspace-tab-rename-$activeTabId')),
+    );
+    await tester.pumpAndSettle();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async => switch (call.method) {
+        'Clipboard.getData' => {'text': 'Copied name'},
+        'Clipboard.hasStrings' => {'value': true},
+        _ => null,
+      },
+    );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextField>(
+            find.byKey(const ValueKey<String>('workspace-tab-rename-field')),
+          )
+          .controller!
+          .text,
+      'Copied name',
+    );
+    expect(workspace.allBlocks(), hasLength(3));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('workspace tab navigation cycles and reveals the selected tab', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          translationControllerProvider.overrideWith(
+            (_) => _ReadyTranslationController(),
+          ),
+          pluginPaletteProvider.overrideWith(
+            (_) => _ReadyPluginPaletteController(),
+          ),
+          onboardingLaunchProvider.overrideWith(
+            (_) => _SeenOnboardingLaunchController(),
+          ),
+        ],
+        child: const NodeQlApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final bar = find.byKey(const ValueKey<String>('workspace-tabs-bar'));
+    final container = ProviderScope.containerOf(tester.element(bar));
+    final tabs = container.read(workspaceTabsProvider.notifier);
+    final first = tabs.state.activeTabId;
+    for (var i = 2; i <= 8; i++) {
+      tabs.addTab(name: 'Workspace query $i');
+    }
+    tabs.selectTab(first);
+    await tester.pumpAndSettle();
+    final second = tabs.state.tabs[1].id;
+    final last = tabs.state.tabs.last.id;
+    final lastTab = find.byKey(ValueKey<String>('workspace-tab-$last'));
+    expect(lastTab.hitTestable(), findsNothing);
+
+    Future<void> keyboardSwitch({bool backwards = false}) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      if (backwards) {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      if (backwards) await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.showKeyboard(find.byType(TextField).first);
+    await keyboardSwitch();
+    expect(tabs.state.activeTabId, second);
+    await keyboardSwitch(backwards: true);
+    expect(tabs.state.activeTabId, first);
+    await keyboardSwitch(backwards: true);
+    expect(tabs.state.activeTabId, last);
+    expect(lastTab.hitTestable(), findsOneWidget);
+    await keyboardSwitch();
+    expect(tabs.state.activeTabId, first);
+    expect(
+      find.byKey(ValueKey<String>('workspace-tab-$first')).hitTestable(),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'wheel, touch and trackpad gestures switch tabs over the tab bar',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1200, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            translationControllerProvider.overrideWith(
+              (_) => _ReadyTranslationController(),
+            ),
+            pluginPaletteProvider.overrideWith(
+              (_) => _ReadyPluginPaletteController(),
+            ),
+            onboardingLaunchProvider.overrideWith(
+              (_) => _SeenOnboardingLaunchController(),
+            ),
+          ],
+          child: const NodeQlApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final bar = find.byKey(const ValueKey<String>('workspace-tabs-bar'));
+      final container = ProviderScope.containerOf(tester.element(bar));
+      final tabs = container.read(workspaceTabsProvider.notifier);
+      final first = tabs.state.activeTabId;
+      tabs.addTab();
+      final second = tabs.state.activeTabId;
+      tabs.addTab();
+      final third = tabs.state.activeTabId;
+      tabs.selectTab(first);
+      await tester.pumpAndSettle();
+      final barCenter = tester.getCenter(bar);
+
+      Future<void> scroll(
+        Offset delta, {
+        PointerDeviceKind kind = PointerDeviceKind.mouse,
+      }) async {
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            kind: kind,
+            position: barCenter,
+            scrollDelta: delta,
+          ),
+        );
+        await tester.pump();
+      }
+
+      await scroll(const Offset(0, 20));
+      expect(tabs.state.activeTabId, second);
+      await scroll(const Offset(0, -20));
+      expect(tabs.state.activeTabId, first);
+      await tester.dragFrom(barCenter, const Offset(-100, 0));
+      await tester.pumpAndSettle();
+      expect(tabs.state.activeTabId, second);
+      await tester.dragFrom(barCenter, const Offset(100, 0));
+      await tester.pumpAndSettle();
+      expect(tabs.state.activeTabId, first);
+
+      final trackpad = await tester.createGesture(
+        kind: PointerDeviceKind.trackpad,
+      );
+      await trackpad.panZoomStart(barCenter);
+      await trackpad.panZoomUpdate(
+        barCenter,
+        pan: const Offset(100, 0),
+        scale: 1.5,
+      );
+      await trackpad.panZoomEnd();
+      expect(tabs.state.activeTabId, first);
+      await trackpad.panZoomStart(barCenter);
+      await trackpad.panZoomUpdate(barCenter, pan: const Offset(100, 10));
+      await trackpad.panZoomEnd();
+      await tester.pump();
+      expect(tabs.state.activeTabId, third);
+
+      // Horizontal scroll signals may arrive in bursts, including momentum.
+      for (var i = 0; i < 4; i++) {
+        await scroll(const Offset(20, 0), kind: PointerDeviceKind.trackpad);
+      }
+      expect(tabs.state.activeTabId, first);
+      await tester.pump(const Duration(milliseconds: 200));
+      await scroll(const Offset(-60, 0), kind: PointerDeviceKind.trackpad);
+      expect(tabs.state.activeTabId, third);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('trackpad swipes move the workspace without zooming', (
     tester,
   ) async {
@@ -1347,6 +1793,130 @@ void main() {
     },
   );
 
+  testWidgets('SELECT picker offers joined columns from the connected query', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1600, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final container = ProviderContainer(
+      overrides: [
+        translationControllerProvider.overrideWith(
+          (_) => _ReadyTranslationController(locale: const Locale('de')),
+        ),
+        sqlModeProvider.overrideWith(
+          (_) =>
+              SqlModeController.session(initialMode: SqlAbstractionMode.simple),
+        ),
+        pluginPaletteProvider.overrideWith(
+          (_) => _ReadyPluginPaletteController(),
+        ),
+        onboardingLaunchProvider.overrideWith(
+          (_) => _SeenOnboardingLaunchController(),
+        ),
+        sqlRuntimeProvider.overrideWith(
+          (_) => SqlRuntimeController(
+            initialState: const SqlRuntimeState(
+              schemas: [
+                TableSchema(name: 'Orders', columns: ['id', 'customer_id']),
+                TableSchema(name: 'Customers', columns: ['id', 'company,name']),
+                TableSchema(name: 'Unrelated', columns: ['other_id']),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    final workspace = container.read(workspaceProvider.notifier)
+      ..resetWithRoot();
+    final select = workspace.addTemplate(
+      BlockType.sqlSelect,
+      workspace.suggestedTemplatePosition(BlockType.sqlSelect),
+      defaults: {'table': 'Orders', 'columns': 'id'},
+    );
+    workspace.addTemplate(
+      BlockType.sqlJoin,
+      const Offset(700, 500),
+      defaults: {'table': 'Unrelated'},
+    );
+    await tester.pumpWidget(
+      UncontrolledProviderScope(container: container, child: const NodeQlApp()),
+    );
+    await tester.pumpAndSettle();
+
+    final columnsSlot = find.byKey(
+      ValueKey('inline-slot-${select.id}-columns'),
+    );
+    Finder option(String label) => find.widgetWithText(CheckboxListTile, label);
+    Future<void> openPicker() async {
+      await tester.tap(columnsSlot);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> showOption(Finder choice) async {
+      await tester.scrollUntilVisible(
+        choice,
+        80,
+        scrollable: find
+            .descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await openPicker();
+    expect(tester.widget<CheckboxListTile>(option('id')).value, isTrue);
+    expect(option('other_id'), findsNothing);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    final join = workspace.addTemplate(
+      BlockType.sqlJoin,
+      select.position + Offset(0, workspace.blockHeight(select)),
+      defaults: {
+        'table': 'Customers',
+        'table_alias': 'c',
+        'left_column': 'Orders.customer_id',
+        'right_column': 'c.id',
+      },
+    );
+    expect(select.next, same(join));
+    await tester.pumpAndSettle();
+    await openPicker();
+    expect(tester.widget<CheckboxListTile>(option('Orders.id')).value, isTrue);
+    final customerId = option('c.id');
+    await showOption(customerId);
+    expect(tester.widget<CheckboxListTile>(customerId).value, isFalse);
+    expect(option('Unrelated.other_id'), findsNothing);
+    final company = option('c."company,name"');
+    await showOption(company);
+    await tester.tap(company);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+
+    final sql = const SqlCompiler().compileWorkspace(workspace.state.roots).sql;
+    final db = sqlite3.openInMemory();
+    addTearDown(db.close);
+    db.execute('''
+      CREATE TABLE Orders(id, customer_id);
+      CREATE TABLE Customers(id, "company,name");
+      INSERT INTO Orders VALUES (42, 8);
+      INSERT INTO Customers VALUES (8, 'Acme');
+    ''');
+    final result = db.select(sql);
+    expect(result.columnNames, ['id', 'company,name']);
+    expect(result.single.values, [42, 'Acme']);
+
+    await openPicker();
+    await showOption(company);
+    expect(tester.widget<CheckboxListTile>(company).value, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('closes schema options after workspace mutations', (
     tester,
   ) async {
@@ -1461,6 +2031,36 @@ void main() {
     expect(textValue, findsOneWidget);
     expect(valueSlot, findsOneWidget);
 
+    final dataTypeColor = tester
+        .widget<BlockShape>(
+          find.descendant(of: textValue, matching: find.byType(BlockShape)),
+        )
+        .color;
+    Color? emptySlotColor(String input) {
+      final field =
+          tester
+                  .widget<GestureDetector>(
+                    find.byKey(
+                      ValueKey<String>('inline-slot-${where.id}-$input'),
+                    ),
+                  )
+                  .child
+              as Container;
+      return (field.decoration as BoxDecoration).color;
+    }
+
+    expect(emptySlotColor('value'), dataTypeColor);
+    final regularSlotColor = emptySlotColor('operator');
+    expect(regularSlotColor, isNot(dataTypeColor));
+    expect(emptySlotColor('column'), regularSlotColor);
+
+    workspace.updateInput(where, 'value', '42');
+    await tester.pumpAndSettle();
+    expect(emptySlotColor('value'), regularSlotColor);
+    workspace.updateInput(where, 'value', '');
+    await tester.pumpAndSettle();
+    expect(emptySlotColor('value'), dataTypeColor);
+
     await tester.tap(textValue);
     await tester.pumpAndSettle();
     expect(reporterForInput(where, 'value'), isNull);
@@ -1481,17 +2081,161 @@ void main() {
     );
   });
 
-  testWidgets('opens and skips the interactive onboarding overlay', (
+  testWidgets(
+    'RTL mirrors docks and palette while keeping canvas coordinates stable',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1600, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final directory = Directory.systemTemp.createTempSync('nodeql-rtl-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        pathProvider,
+        (_) async => directory.path,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          pathProvider,
+          null,
+        ),
+      );
+      final translations = _RtlTranslationController();
+      final container = ProviderContainer(
+        overrides: [
+          translationControllerProvider.overrideWith((_) => translations),
+          pluginPaletteProvider.overrideWith(
+            (_) => _ReadyPluginPaletteController(),
+          ),
+          onboardingLaunchProvider.overrideWith(
+            (_) => _SeenOnboardingLaunchController(),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const NodeQlApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final workspace = container.read(workspaceProvider.notifier);
+      workspace.resetWithRoot();
+      await tester.pumpAndSettle();
+      final root = workspace.allBlocks().first;
+      final position = root.position;
+      final palette = find.byKey(const ValueKey('node-palette'));
+      final canvas = find.byKey(const ValueKey('workspace-canvas'));
+      final output = find.byKey(const ValueKey('sqlite-command-output-window'));
+      for (final tag in ['ar', 'en', 'ar', 'en']) {
+        await translations.setLocaleTag(tag);
+        await tester.pumpAndSettle();
+        final paletteRect = tester.getRect(palette);
+        final canvasRect = tester.getRect(canvas);
+        final outputRect = tester.getRect(output);
+        if (tag == 'ar') {
+          expect(outputRect.right, lessThanOrEqualTo(canvasRect.left + 1));
+          expect(canvasRect.right, lessThanOrEqualTo(paletteRect.left));
+        } else {
+          expect(paletteRect.right, lessThanOrEqualTo(canvasRect.left));
+          expect(canvasRect.right, lessThanOrEqualTo(outputRect.left + 1));
+        }
+        final block = find.byWidgetPredicate(
+          (widget) => widget is BlockShape && widget.node.id == root.id,
+        );
+        final blockRect = tester.getRect(block);
+        expect(blockRect.left, greaterThanOrEqualTo(canvasRect.left));
+        expect(blockRect.left, lessThan(canvasRect.right));
+        expect(root.position, position);
+        expect(tester.takeException(), isNull);
+      }
+      await translations.setLocaleTag('ar');
+      await tester.pumpAndSettle();
+      final layouts = container.read(workbenchLayoutProvider.notifier);
+      for (final mode in RuntimePanelLayoutMode.values) {
+        layouts.setRuntimePanelLayout(mode);
+        await tester.pumpAndSettle();
+        final canvasRect = tester.getRect(canvas);
+        final commandRect = tester.getRect(output);
+        if (mode == RuntimePanelLayoutMode.commandBottom) {
+          expect(commandRect.top, greaterThanOrEqualTo(canvasRect.bottom));
+        } else {
+          expect(commandRect.right, lessThanOrEqualTo(canvasRect.left + 1));
+        }
+      }
+      layouts.setRuntimePanelLayout(RuntimePanelLayoutMode.rightSplit);
+      await tester.pumpAndSettle();
+      final paletteRect = tester.getRect(palette);
+      await tester.dragFrom(
+        Offset(paletteRect.left - 4, 500),
+        const Offset(-40, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.getSize(palette).width, greaterThan(paletteRect.width));
+      final outputRect = tester.getRect(output);
+      await tester.dragFrom(
+        Offset(outputRect.right - 4, outputRect.top + 100),
+        const Offset(30, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.getSize(output).width, greaterThan(outputRect.width));
+      await tester.tap(find.byIcon(Icons.settings));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getCenter(find.byKey(const ValueKey('settings-close'))).dx,
+        lessThan(100),
+      );
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byKey(const ValueKey('settings-close')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('open-workshop')));
+      await tester.pumpAndSettle();
+      final workshopCanvas = tester.getRect(
+        find.byKey(const ValueKey('workshop-workspace-canvas')),
+      );
+      expect(
+        tester.getRect(output).right,
+        lessThanOrEqualTo(workshopCanvas.left + 1),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('switches onboarding languages and opens a pending catalog', (
     tester,
   ) async {
     await tester.binding.setSurfaceSize(const Size(1600, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.createTempSync('nodeql-onboarding-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      pathProvider,
+      (_) async => directory.path,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        pathProvider,
+        null,
+      ),
+    );
+    final settings = File('${directory.path}/locale.json');
+    final repository = _OnboardingTranslationRepository();
+    late TranslationController translations;
+    await tester.runAsync(() async {
+      translations = TranslationController(
+        repository,
+        settingsFile: () async => settings,
+        appVersion: () async => '1.0.0',
+      );
+      while (translations.state.loading) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+    });
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          translationControllerProvider.overrideWith(
-            (_) => _ReadyTranslationController(),
-          ),
+          translationControllerProvider.overrideWith((_) => translations),
           pluginPaletteProvider.overrideWith(
             (_) => _ReadyPluginPaletteController(),
           ),
@@ -1508,9 +2252,97 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Choose nodes'), findsOneWidget);
+    final toolbarControls = find.byKey(
+      const ValueKey('toolbar-language-controls'),
+    );
+    final walkthrough = find.byType(NodeQlOnboardingOverlay);
+    expect(
+      find.descendant(
+        of: toolbarControls,
+        matching: find.byKey(const ValueKey('toolbar-language-selector')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: walkthrough,
+        matching: find.byType(DropdownButton<String>),
+      ),
+      findsNothing,
+    );
+    expect(
+      tester.getRect(toolbarControls).bottom,
+      lessThanOrEqualTo(tester.getRect(walkthrough).top),
+    );
+    await tester.tap(find.byKey(const ValueKey('onboarding-next')));
+    await tester.pumpAndSettle();
+    expect(find.text('Connect nodes'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('toolbar-language-selector')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Deutsch').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Nodes verbinden'), findsOneWidget);
+    expect(find.text('Weiter'), findsOneWidget);
+    expect(find.text('2 / 4'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('toolbar-language-selector')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Français').last);
+    await tester.pumpAndSettle();
+    expect(translations.state.locale.toLanguageTag(), 'fr');
+    expect(find.text('Connecter les nœuds'), findsOneWidget);
+    expect(find.text('Suivant'), findsOneWidget);
+    expect(find.text('2 / 4'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('toolbar-manage-languages')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(translations.state.syncing, isTrue);
+    expect(find.text('English'), findsWidgets);
+    repository.manifest.completeError(StateError('offline'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('offline'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    expect(find.text('Connecter les nœuds'), findsOneWidget);
+
+    repository.manifest = Completer<TranslationManifest>()
+      ..complete(
+        TranslationManifest(
+          generatedAt: DateTime.utc(2026, 11, 27),
+          minimumAppVersion: '0.1.0',
+          languages: [
+            TranslationLanguage(
+              locale: 'de',
+              nativeName: 'Deutsch',
+              direction: TranslationDirection.ltr,
+              revision: 2,
+              completion: 100,
+              downloadUrl: Uri.https('kartoffelspalt.github.io', '/de.json'),
+              sha256: '0' * 64,
+              size: 100,
+            ),
+          ],
+        ),
+      );
+    await tester.tap(find.byKey(const ValueKey('toolbar-manage-languages')));
+    await tester.pumpAndSettle();
+    expect(find.text('Deutsch'), findsOneWidget);
+    await tester.tap(find.text('Install'));
+    await tester.pumpAndSettle();
+    expect(translations.state.installed['de']?.revision, 2);
+    await tester.tap(find.text('Deutsch'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Schließen'));
+    await tester.pumpAndSettle();
+    expect(find.text('Abfragen verbinden'), findsOneWidget);
+    expect(find.text('2 / 4'), findsOneWidget);
+
     await tester.tap(find.byKey(const ValueKey<String>('onboarding-skip')));
     await tester.pumpAndSettle();
-    expect(find.text('Choose nodes'), findsNothing);
+    expect(find.text('Abfragen verbinden'), findsNothing);
   });
 }
 
@@ -1550,6 +2382,15 @@ class _WorkshopTranslationController extends _ReadyTranslationController {
   }
 }
 
+class _RecordingSqlRuntimeController extends SqlRuntimeController {
+  final executedSql = <String>[];
+
+  @override
+  Future<void> executeProgram(SqliteProgram program) async {
+    executedSql.add(const SqliteDialectRenderer().render(program).sql);
+  }
+}
+
 class _ReadyTranslationController extends TranslationController {
   _ReadyTranslationController({Locale locale = const Locale('en')})
     : super(
@@ -1581,6 +2422,8 @@ class _ReadyTranslationController extends TranslationController {
       'workspace.rope.source': 'Source',
       'workspace.rope.target': 'Target',
       'workspace.rope.delete': 'Delete rope',
+      'workspace.copy': 'Copy nodes',
+      'workspace.paste': 'Paste nodes',
       'settings.title': 'Settings',
       'settings.plugins': 'Manage Plugins',
       'settings.languages': 'Manage Languages',
@@ -1594,6 +2437,9 @@ class _ReadyTranslationController extends TranslationController {
       'common.close': 'Close',
       'tabs.add': 'Create query tab',
       'tabs.executionOrder': 'Query execution order',
+      'tabs.executionMode': 'Choose which workspace tabs to run',
+      'tabs.runAll': 'All tabs in order',
+      'tabs.runCurrent': 'Current tab only',
       'tabs.dragToReorder': 'Drag to change execution order',
       'tabs.defaultName': 'Query {number}',
       'tabs.rename': 'Rename tab',
@@ -1605,6 +2451,7 @@ class _ReadyTranslationController extends TranslationController {
           'The workspace "{name}" and all of its contents will be permanently deleted.',
       'tabs.deleteLastDisabled': 'The last workspace cannot be deleted.',
       'common.cancel': 'Cancel',
+      'common.ok': 'OK',
       'common.delete': 'Delete',
       'palette.search': 'Search command',
       'palette.category.dql': 'Query data',
@@ -1662,4 +2509,77 @@ class _WidgetTestTranslationRepository implements TranslationRepository {
 
   @override
   Future<void> remove(String locale) async {}
+}
+
+class _OnboardingTranslationRepository
+    extends _WidgetTestTranslationRepository {
+  var manifest = Completer<TranslationManifest>();
+
+  @override
+  Future<TranslationManifest> fetchManifest() => manifest.future;
+
+  @override
+  Future<TranslationPackage> install(TranslationLanguage language) async =>
+      TranslationPackage(
+        locale: language.locale,
+        revision: language.revision,
+        messages: const {'onboarding.workspace.title': 'Abfragen verbinden'},
+      );
+
+  @override
+  Future<Map<String, String>> loadEnglishMessages() async =>
+      Map<String, String>.from(
+        (jsonDecode(File('assets/translations/en.json').readAsStringSync())
+                as Map<String, dynamic>)['messages']
+            as Map,
+      );
+
+  @override
+  Future<List<TranslationPackage>> loadCachedPackages() async => const [
+    TranslationPackage(
+      locale: 'fr',
+      revision: 1,
+      messages: {
+        'onboarding.workspace.title': 'Connecter les nœuds',
+        'onboarding.next': 'Suivant',
+      },
+      isBundled: true,
+    ),
+  ];
+}
+
+class _RtlTranslationController extends _ReadyTranslationController {
+  _RtlTranslationController() {
+    _messages = Map<String, String>.from(
+      (jsonDecode(File('assets/translations/en.json').readAsStringSync())
+              as Map)['messages']
+          as Map,
+    );
+    setLocaleTag('en');
+  }
+
+  late final Map<String, String> _messages;
+
+  @override
+  Future<void> setLocaleTag(String localeTag) async {
+    final rtl = localeTag == 'ar';
+    state = TranslationState(
+      locale: Locale(localeTag),
+      loading: false,
+      installed: const {
+        'ar': TranslationPackage(locale: 'ar', revision: 1, messages: {}),
+      },
+      catalog: TranslationCatalog(
+        locale: localeTag,
+        messages: rtl
+            ? const {
+                'toolbar.mountDatabase': 'تحميل قاعدة البيانات',
+                'toolbar.workshop': 'ورشة عمل',
+              }
+            : _messages,
+        englishMessages: _messages,
+        direction: rtl ? TranslationDirection.rtl : TranslationDirection.ltr,
+      ),
+    );
+  }
 }

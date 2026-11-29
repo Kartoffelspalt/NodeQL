@@ -7,6 +7,96 @@ import 'package:nodeql/features/workbench/presentation/engine/workspace_engine.d
 import 'package:nodeql/features/workbench/presentation/engine/workspace_tabs.dart';
 
 void main() {
+  test('current-tab execution follows live edits and tab changes', () {
+    final workspace = WorkspaceController()..resetWithRoot();
+    addTearDown(workspace.dispose);
+    final tabs = WorkspaceTabsController(
+      workspace,
+      initialWorkspaceJson: workspace.toJsonString(),
+    );
+    addTearDown(tabs.dispose);
+    _addSelect(workspace, 'first_table');
+    final firstId = tabs.state.activeTabId;
+    tabs.setExecutionMode(WorkspaceExecutionMode.activeTab);
+    tabs.addTab(name: 'Second');
+    _addSelect(workspace, 'second_table');
+    final secondId = tabs.state.activeTabId;
+    String sql() =>
+        const SqlCompiler().compileWorkspace(tabs.executionRoots()).sql;
+    expect(sql(), 'SELECT * FROM second_table;');
+    final select = workspace.allBlocks().firstWhere(
+      (node) => node.type == BlockType.sqlSelect,
+    );
+    workspace.updateInput(select, 'table', 'edited_table');
+    expect(sql(), 'SELECT * FROM edited_table;');
+    tabs.renameTab(secondId, 'Edited');
+    tabs.reorderTabs(0, 1);
+    expect(sql(), 'SELECT * FROM edited_table;');
+    tabs.selectTab(firstId);
+    expect(sql(), 'SELECT * FROM first_table;');
+    tabs.deleteTab(firstId);
+    expect(sql(), 'SELECT * FROM edited_table;');
+    expect(tabs.state.executionMode, WorkspaceExecutionMode.activeTab);
+    tabs.addImportedWorkspace([
+      EventBlock(id: 'imported', position: Offset.zero)
+        ..next = OperatorBlock(
+          id: 'import-select',
+          position: Offset.zero,
+          operatorType: BlockType.sqlSelect,
+          inputs: {'table': 'imported_table', 'columns': '*'},
+        ),
+    ]);
+    expect(sql(), 'SELECT * FROM imported_table;');
+    tabs.setExecutionMode(WorkspaceExecutionMode.allTabs);
+    expect(sql(), 'SELECT * FROM edited_table;\nSELECT * FROM imported_table;');
+  });
+
+  test(
+    'project round-trip retains execution mode and supports older projects',
+    () {
+      final workspace = WorkspaceController()..resetWithRoot();
+      addTearDown(workspace.dispose);
+      final tabs = WorkspaceTabsController(
+        workspace,
+        initialWorkspaceJson: workspace.toJsonString(),
+      );
+      addTearDown(tabs.dispose);
+      _addSelect(workspace, 'one');
+      tabs.addTab(name: 'Two');
+      _addSelect(workspace, 'two');
+      tabs.setExecutionMode(WorkspaceExecutionMode.activeTab);
+      final payload = tabs.toProjectJson();
+      final restoredWorkspace = WorkspaceController()..resetWithRoot();
+      addTearDown(restoredWorkspace.dispose);
+      final restored = WorkspaceTabsController(
+        restoredWorkspace,
+        initialWorkspaceJson: restoredWorkspace.toJsonString(),
+      );
+      addTearDown(restored.dispose);
+      expect(restored.loadFromProjectJson(payload), isTrue);
+      expect(restored.state.executionMode, WorkspaceExecutionMode.activeTab);
+      expect(
+        const SqlCompiler().compileWorkspace(restored.executionRoots()).sql,
+        'SELECT * FROM two;',
+      );
+      expect(restored.state.tabs, hasLength(2));
+      for (final legacyMode in [null, 'futureMode']) {
+        final legacy = Map<String, dynamic>.from(payload)
+          ..remove('executionMode');
+        if (legacyMode != null) legacy['executionMode'] = legacyMode;
+        expect(restored.loadFromProjectJson(legacy), isTrue);
+        expect(restored.state.executionMode, WorkspaceExecutionMode.allTabs);
+        expect(
+          const SqlCompiler().compileWorkspace(restored.executionRoots()).sql,
+          'SELECT * FROM one;\nSELECT * FROM two;',
+        );
+      }
+      restored.setExecutionMode(WorkspaceExecutionMode.activeTab);
+      restored.resetToCurrentWorkspace();
+      expect(restored.state.executionMode, WorkspaceExecutionMode.allTabs);
+    },
+  );
+
   test('tabs preserve independent workspaces and execute in visible order', () {
     final workspace = WorkspaceController()..resetWithRoot();
     final tabs = WorkspaceTabsController(

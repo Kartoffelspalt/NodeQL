@@ -232,6 +232,10 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
   final List<String> _redoStack = <String>[];
   String? _dragStartSnapshot;
   bool _dragChanged = false;
+  // Keep the clipboard outside WorkspaceState so switching queries and undoing
+  // edits cannot replace the copied selection.
+  String? _copiedNodesJson;
+  int _pasteCount = 0;
 
   void setScale(double scale) {
     state = state.copyWith(scale: scale.clamp(0.5, 2.0));
@@ -488,6 +492,7 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
     state = state.copyWith(
       draggingId: hit?.id,
       selectedBlockId: hit?.id,
+      selectedBlockIds: hit == null ? <String>{} : <String>{hit.id},
       clearSelectedColumnLink: true,
       clearHighlight: true,
       clearRejected: true,
@@ -567,8 +572,7 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
     if (hit == null) {
       if (!append) {
         state = state.copyWith(
-          selectedBlockId: null,
-          selectedBlockIds: <String>{},
+          clearSelected: true,
           clearSelectedColumnLink: true,
           revision: state.revision + 1,
         );
@@ -588,8 +592,9 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
         ..add(hit.id);
     }
     state = state.copyWith(
-      selectedBlockId: hit.id,
+      selectedBlockId: nextSet.contains(hit.id) ? hit.id : nextSet.firstOrNull,
       selectedBlockIds: nextSet,
+      clearSelected: nextSet.isEmpty,
       clearSelectedColumnLink: true,
       revision: state.revision + 1,
     );
@@ -606,6 +611,7 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
     state = state.copyWith(
       selectedBlockId: next.isEmpty ? null : next.first,
       selectedBlockIds: next,
+      clearSelected: next.isEmpty,
       clearSelectedColumnLink: true,
       revision: state.revision + 1,
     );
@@ -627,6 +633,155 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
       clearSelectedColumnLink: true,
       revision: state.revision + 1,
     );
+  }
+
+  bool get canPasteNodes => _copiedNodesJson != null;
+
+  /// Copies selected blocks, including embedded expressions and container
+  /// contents. Selecting a query trigger copies its entire attached script.
+  /// Ordinary blocks only keep successors that are also selected.
+  bool copySelected() {
+    final selected = state.selectedBlockIds.isNotEmpty
+        ? state.selectedBlockIds
+        : <String>{if (state.selectedBlockId != null) state.selectedBlockId!};
+    final blocks = allBlocks();
+    final included = <String>{};
+    for (final node in blocks.where((node) => selected.contains(node.id))) {
+      included.add(node.id);
+      if (node is EventBlock) {
+        included.addAll(_subTreeIds(node));
+      } else {
+        for (final child in node.children) {
+          included.addAll(_subTreeIds(child));
+        }
+      }
+    }
+    if (included.isEmpty) return false;
+
+    final attached = <String>{};
+    for (final node in blocks.where((node) => included.contains(node.id))) {
+      if (node.next != null && included.contains(node.next!.id)) {
+        attached.add(node.next!.id);
+      }
+      attached.addAll(
+        node.children
+            .where((child) => included.contains(child.id))
+            .map((n) => n.id),
+      );
+    }
+
+    Map<String, dynamic> encodeNode(BlockNode node) => <String, dynamic>{
+      'id': node.id,
+      'type': node.type.name,
+      'position': <String, double>{
+        'dx': node.position.dx,
+        'dy': node.position.dy,
+      },
+      'inputs': node.inputs,
+      'next': node.next != null && included.contains(node.next!.id)
+          ? encodeNode(node.next!)
+          : null,
+      'children': <Map<String, dynamic>>[
+        for (final child in node.children)
+          if (included.contains(child.id)) encodeNode(child),
+      ],
+    };
+
+    _copiedNodesJson = jsonEncode(<Map<String, dynamic>>[
+      for (final node in blocks)
+        if (included.contains(node.id) && !attached.contains(node.id))
+          encodeNode(node),
+    ]);
+    _pasteCount = 0;
+    return true;
+  }
+
+  /// Inserts an independent copy into the active query as one undoable edit.
+  /// Internal column links follow the new IDs; links outside the copy are dropped.
+  List<BlockNode> pasteCopiedNodes({Offset? position}) {
+    final source = _copiedNodesJson;
+    if (source == null) return const <BlockNode>[];
+    final serialized = (jsonDecode(source) as List)
+        .cast<Map<String, dynamic>>();
+
+    Iterable<Map<String, dynamic>> walkJson(Map<String, dynamic> node) sync* {
+      yield node;
+      if (node['next'] case final Map<String, dynamic> next) {
+        yield* walkJson(next);
+      }
+      for (final child
+          in (node['children'] as List).cast<Map<String, dynamic>>()) {
+        yield* walkJson(child);
+      }
+      final reporters = (node['inputs'] as Map)[reporterInputsKey];
+      if (reporters is Map) {
+        for (final reporter
+            in reporters.values.whereType<Map<String, dynamic>>()) {
+          yield* walkJson(reporter);
+        }
+      }
+    }
+
+    final nodes = serialized.expand(walkJson).toList(growable: false);
+    final prefix =
+        '${DateTime.now().microsecondsSinceEpoch}_${_random.nextInt(9000)}';
+    final ids = <String, String>{
+      for (var i = 0; i < nodes.length; i++)
+        nodes[i]['id'] as String: 'paste_${prefix}_$i',
+    };
+    for (final node in nodes) {
+      node['id'] = ids[node['id']];
+      final inputs = node['inputs'] as Map<String, dynamic>;
+      final sourceId = inputs[columnSourceNodeInput];
+      if (sourceId != null) {
+        final copiedSource = ids[sourceId];
+        if (copiedSource == null) {
+          inputs.remove(columnSourceNodeInput);
+        } else {
+          inputs[columnSourceNodeInput] = copiedSource;
+        }
+      }
+    }
+    final roots = BlockNode.fromJsonList(serialized);
+    final canAppend = roots.length == 1 && hasTopConnector(roots.single);
+    final anchor = Offset(
+      roots.map((node) => node.position.dx).reduce(min),
+      roots.map((node) => node.position.dy).reduce(min),
+    );
+    final target =
+        position ??
+        (canAppend
+            ? suggestedTemplatePosition(roots.single.type)
+            : (const Offset(80, 120) - state.pan) / state.scale +
+                  Offset(24.0 * _pasteCount, 24.0 * _pasteCount));
+    final delta = target - anchor;
+    for (final root in roots) {
+      root.position += delta;
+    }
+    final pastedIds = <String>{for (final root in roots) ..._subTreeIds(root)};
+
+    _pushUndoSnapshot();
+    state = state.copyWith(roots: <BlockNode>[...state.roots, ...roots]);
+    if (canAppend) {
+      final snap = _findBestSnap(
+        roots.single,
+        excludedIds: _subTreeIds(roots.single),
+      );
+      if (snap != null) _insertBySnap(roots.single, snap.target, snap.zone);
+    }
+    _relayoutAll();
+    state = state.copyWith(
+      selectedBlockId: roots.first.id,
+      selectedBlockIds: pastedIds,
+      clearDrag: true,
+      clearHighlight: true,
+      clearRejected: true,
+      clearColumnLink: true,
+      clearSelectedColumnLink: true,
+      revision: state.revision + 1,
+    );
+    _pasteCount++;
+    return roots;
   }
 
   void purgeSelectedNode(String targetId) {
@@ -1048,6 +1203,12 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
     if (oldHeight == null || (oldHeight - clampedHeight).abs() >= 0.5) {
       node.inputs['__height'] = clampedHeight;
     }
+  }
+
+  /// Realigns connected blocks once their rendered sizes are available.
+  void applyRenderMetricsToLayout() {
+    _relayoutAll();
+    _touch();
   }
 
   bool get canUndo => _undoStack.isNotEmpty;

@@ -144,6 +144,21 @@ double baseHeightForBlock(BlockNode node) {
 bool isJoinType(BlockType type) =>
     blockVisualKindForType(type) == BlockVisualKind.join;
 
+BlockNode selectSourceNode(BlockNode select) =>
+    select.next?.type == BlockType.sqlFrom ? select.next! : select;
+
+/// Returns the JOIN clauses belonging to this SELECT, in query order.
+Iterable<BlockNode> selectJoinNodes(BlockNode select) sync* {
+  if (select.type != BlockType.sqlSelect) return;
+  final source = selectSourceNode(select);
+  final seen = <String>{select.id, source.id};
+  var node = source.next;
+  while (node != null && isJoinType(node.type) && seen.add(node.id)) {
+    yield node;
+    node = node.next;
+  }
+}
+
 String joinTypeForNode(BlockNode node) => switch (node.type) {
   BlockType.sqlLeftJoin => 'LEFT',
   BlockType.sqlRightJoin => 'RIGHT',
