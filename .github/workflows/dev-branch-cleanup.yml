@@ -4,6 +4,12 @@ on:
   pull_request_target:
     types: [closed]
     branches: [master]
+  workflow_dispatch:
+    inputs:
+      release_pr:
+        description: Number of the merged dev-to-master pull request
+        type: number
+        required: true
 
 permissions: {}
 
@@ -11,13 +17,39 @@ jobs:
   sync-dev:
     name: Sync master back to dev
     if: >-
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.ref == 'dev' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.merged == true &&
+       github.event.pull_request.head.ref == 'dev' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: read
     steps:
+      - name: Verify the merged release pull request
+        id: release-pr
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR_NUMBER: ${{ inputs.release_pr }}
+        run: |
+          if [[ ! "$RELEASE_PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::Enter the number of a merged dev-to-master pull request.'
+            exit 1
+          fi
+          pull_request="$(gh api "/repos/$GITHUB_REPOSITORY/pulls/$RELEASE_PR_NUMBER")"
+          if ! jq -er --arg repo "$GITHUB_REPOSITORY" '
+            select(.merged_at != null and .base.ref == "master" and
+              .base.repo.full_name == $repo and .head.ref == "dev" and
+              .head.repo.full_name == $repo and .head.sha != null and
+              .merge_commit_sha != null) |
+            "dev-sha=\(.head.sha)", "merge-sha=\(.merge_commit_sha)"
+          ' <<< "$pull_request" >> "$GITHUB_OUTPUT"; then
+            echo '::error::The pull request must be merged from dev to master in this repository.'
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           ref: master
@@ -25,6 +57,6 @@ jobs:
       - name: Sync master into dev without rewriting history
         shell: bash
         env:
-          MERGED_DEV_SHA: ${{ github.event.pull_request.head.sha }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          MERGED_DEV_SHA: ${{ steps.release-pr.outputs.dev-sha || github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ steps.release-pr.outputs.merge-sha || github.event.pull_request.merge_commit_sha }}
         run: bash tool/sync_dev_after_merge.sh
