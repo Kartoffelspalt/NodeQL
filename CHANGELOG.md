@@ -50,7 +50,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   standalone pre-release from GitHub Actions.
 - Add a workflow to align `dev` with `master` after a release pull request
   merges, while preserving new work pushed to `dev`.
-- Extend the native Rust prototype with a desktop workbench and SQLite readers.
 
 ### Fixed
 
