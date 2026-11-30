@@ -13,6 +13,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tool/bla/package-lock.json
+      - name: Test BLA release checks
+        working-directory: tool/bla
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - name: Test release version validation
         run: python3 -m unittest discover -s test/tool -p '*_test.py'
       - uses: subosito/flutter-action@v2

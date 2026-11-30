@@ -32,6 +32,13 @@ migrate_working_dir/
 .pub/
 /build/
 /coverage/
+/tool/bla/node_modules/
+
+# Local BLA outputs and obfuscation recovery data
+.bla-hardened/
+.bla-protected/
+.blarc
+/build-private/
 
 # Symbolication related
 app.*.symbols

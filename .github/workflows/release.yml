@@ -135,6 +135,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tool/bla/package-lock.json
+      - name: Test BLA release checks
+        working-directory: tool/bla
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - name: Test release version validation
         run: python3 -m unittest discover -s test/tool -p '*_test.py'
       - uses: subosito/flutter-action@v2
@@ -276,11 +286,22 @@ jobs:
       - name: Build Linux bundle
         run: >
           flutter build linux --release
+          --obfuscate
+          --split-debug-info="${{ runner.temp }}/nodeql-symbols/linux"
           -t lib/main.dart
           --dart-define=NODEQL_RELEASE_OWNER=${{ github.repository_owner }}
           --dart-define=NODEQL_RELEASE_REPOSITORY=${{ github.event.repository.name }}
           --dart-define=NODEQL_TRANSLATION_MANIFEST_URL=${{ env.TRANSLATION_MANIFEST_URL }}
           --dart-define=NODEQL_TRANSLATION_CONTRIBUTION_URL=${{ env.TRANSLATION_CONTRIBUTION_URL }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tool/bla/package-lock.json
+      - name: Check Linux release exposure with BLA
+        run: |
+          npm ci --prefix tool/bla --ignore-scripts --no-audit --no-fund
+          node tool/bla/check-release.mjs build/linux/x64/release/bundle --native lib/libapp.so
       - name: Package Linux bundle and Debian package
         shell: bash
         run: |
@@ -430,11 +451,22 @@ jobs:
       - name: Build macOS application
         run: >
           flutter build macos --release
+          --obfuscate
+          --split-debug-info="${{ runner.temp }}/nodeql-symbols/macos"
           -t lib/main.dart
           --dart-define=NODEQL_RELEASE_OWNER=${{ github.repository_owner }}
           --dart-define=NODEQL_RELEASE_REPOSITORY=${{ github.event.repository.name }}
           --dart-define=NODEQL_TRANSLATION_MANIFEST_URL=${{ env.TRANSLATION_MANIFEST_URL }}
           --dart-define=NODEQL_TRANSLATION_CONTRIBUTION_URL=${{ env.TRANSLATION_CONTRIBUTION_URL }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tool/bla/package-lock.json
+      - name: Check macOS release exposure with BLA
+        run: |
+          npm ci --prefix tool/bla --ignore-scripts --no-audit --no-fund
+          node tool/bla/check-release.mjs build/macos/Build/Products/Release/NodeQL.app --native Contents/Frameworks/App.framework/App
       - name: Configure macOS updates
         if: env.SPARKLE_PUBLIC_ED_KEY != ''
         shell: bash
@@ -584,11 +616,25 @@ jobs:
       - name: Build Windows bundle
         run: >
           flutter build windows --release
+          --obfuscate
+          --split-debug-info="${{ runner.temp }}/nodeql-symbols/windows"
           -t lib/main.dart
           --dart-define=NODEQL_RELEASE_OWNER=${{ github.repository_owner }}
           --dart-define=NODEQL_RELEASE_REPOSITORY=${{ github.event.repository.name }}
           --dart-define=NODEQL_TRANSLATION_MANIFEST_URL=${{ env.TRANSLATION_MANIFEST_URL }}
           --dart-define=NODEQL_TRANSLATION_CONTRIBUTION_URL=${{ env.TRANSLATION_CONTRIBUTION_URL }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tool/bla/package-lock.json
+      - name: Check Windows release exposure with BLA
+        shell: pwsh
+        run: |
+          npm ci --prefix tool/bla --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'BLA installation failed.' }
+          node tool/bla/check-release.mjs build/windows/x64/runner/Release --native data/app.so
+          if ($LASTEXITCODE -ne 0) { throw 'BLA release inspection failed.' }
       - name: Decode Windows code-signing certificate
         if: ${{ env.WINDOWS_CERTIFICATE_P12_BASE64 != '' && env.WINDOWS_CERTIFICATE_PASSWORD != '' }}
         shell: pwsh

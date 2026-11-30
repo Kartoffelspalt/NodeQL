@@ -106,6 +106,61 @@ builds the standalone authoring app and prepares its own release drafts.
 Published packages and teaching materials appear on the
 [Workshop Admin release page](https://kartoffelspalt.github.io/NodeQL-Workshop-Admin/).
 
+## Release hardening with BLA
+
+Desktop release builds use Flutter's `--obfuscate` and `--split-debug-info`.
+Recovery symbols go into `${RUNNER_TEMP}/nodeql-symbols/<platform>`, outside
+the shipping bundle. They are not uploaded as public release assets or Actions
+artifacts. Hosted runners discard them after the job; preserving readable crash
+traces requires copying the matching symbols to private storage before cleanup.
+For local builds, keep them in the ignored `build-private/` directory and back
+them up privately. Symbols from a rebuild cannot decode an earlier build.
+
+Before signing and packaging, `tool/bla/check-release.mjs` uses
+[BLA 3.7.0](https://github.com/qybaihe/bla) to inspect source maps,
+check release hygiene, and report native AOT exposure. The isolated npm lockfile
+pins BLA and its dependencies; installation disables lifecycle scripts. Node.js
+24.11 or newer is required. BLA is a build dependency, not an app dependency.
+
+The check blocks embedded source text, unresolved source map references,
+incomplete inspections, debug and obfuscation symbols, dotenv files, signing
+containers, detected private keys, and links outside the bundle. macOS framework
+aliases within the bundle are allowed. BLA's solution/writeup filename warning
+does not block NodeQL's intentional educational material. This is a packaging
+check, not a comprehensive secret scanner or vulnerability audit.
+
+To reproduce the macOS checks locally:
+
+```sh
+npm ci --prefix tool/bla --ignore-scripts --no-audit --no-fund
+npm test --prefix tool/bla
+flutter build macos --release --obfuscate \
+  --split-debug-info=build-private/symbols/macos -t lib/main.dart
+node tool/bla/check-release.mjs build/macos/Build/Products/Release/NodeQL.app \
+  --native Contents/Frameworks/App.framework/App \
+  --report build/bla-reports/macos.json
+codesign --verify --deep --strict build/macos/Build/Products/Release/NodeQL.app
+```
+
+Linux uses `build/linux/x64/release/bundle --native lib/libapp.so`; Windows
+uses `build/windows/x64/runner/Release --native data/app.so`. Pass only the
+shipping directory, never the source checkout or the entire build directory.
+The equivalent release flags work on all three desktop targets. Test the built
+app's project save/load, SQL execution, plugins, and update behavior before
+publishing; debug-mode tests cannot prove obfuscated runtime equivalence.
+
+BLA's native exposure score is informational and is not a release threshold.
+`UNPROTECTED` means BLA has not injected its native shield, even when the
+packaging check passes. No binary rewriting, SQLite honey tables, WASM export
+changes, or AI-directed bait are enabled. BLA preserves already signed Mach-O
+binaries byte for byte, so blindly running `bla harden --apply` would not add a
+native shield to the macOS app. A local `protect` probe with 3.7.0 returned
+`BLA_PROTECTED` despite producing byte-identical output; that label alone is
+not evidence of added protection. The release check freshly audits the actual
+shipping binary and records its SHA-256. Flutter obfuscation only obscures symbol names;
+it does not encrypt assets or credentials or prevent reverse engineering. See
+[Flutter's obfuscation limitations](https://docs.flutter.dev/deployment/obfuscate).
+
 ## Signing
 
 The workflow always publishes usable desktop installers. Signing is optional:
