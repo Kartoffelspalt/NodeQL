@@ -34,6 +34,61 @@ import 'package:nodeql/localization/translation_controller.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 void main() {
+  testWidgets('school workbench opens exam mode from its toolbar', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1500, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.createTempSync('nodeql-school-ui-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      pathProvider,
+      (_) async => directory.path,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(pathProvider, null));
+
+    final opened = Completer<void>();
+    final entry = find.byKey(const ValueKey('open-exam-mode'));
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            translationControllerProvider.overrideWith(
+              (_) => _ReadyTranslationController(),
+            ),
+            pluginPaletteProvider.overrideWith(
+              (_) => _ReadyPluginPaletteController(),
+            ),
+            onboardingLaunchProvider.overrideWith(
+              (_) => _SeenOnboardingLaunchController(),
+            ),
+          ],
+          child: NodeQlApp(
+            showUpdateChecks: false,
+            onOpenExam: () async => opened.complete(),
+          ),
+        ),
+      );
+      final deadline = Stopwatch()..start();
+      while (tester.widget<IconButton>(entry).onPressed == null &&
+          deadline.elapsed < const Duration(seconds: 3)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
+      expect(tester.widget<IconButton>(entry).onPressed, isNotNull);
+      await tester.tap(entry);
+      deadline.reset();
+      while (!opened.isCompleted &&
+          deadline.elapsed < const Duration(seconds: 3)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
+    });
+    expect(opened.isCompleted, isTrue);
+  });
+
   testWidgets('official workshops preserve nodes, resume and repeat', (
     tester,
   ) async {

@@ -7,7 +7,10 @@ import 'package:nodeql/localization/translation_controller.dart';
 import 'package:nodeql/ui/shell/workbench_shell.dart';
 
 class NodeQlApp extends ConsumerWidget {
-  const NodeQlApp({super.key});
+  const NodeQlApp({super.key, this.onOpenExam, this.showUpdateChecks = true});
+
+  final Future<void> Function()? onOpenExam;
+  final bool showUpdateChecks;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -37,7 +40,10 @@ class NodeQlApp extends ConsumerWidget {
         textDirection: translations.catalog.textDirection,
         child: child!,
       ),
-      home: const WorkbenchShell(),
+      home: WorkbenchShell(
+        onOpenExam: onOpenExam,
+        showUpdateChecks: showUpdateChecks,
+      ),
     );
   }
 }

@@ -53,7 +53,13 @@ class WorkbenchLayoutController extends StateNotifier<WorkbenchLayout> {
     _restoreFuture = _restore();
   }
 
-  final Future<File> Function() _storageFile;
+  WorkbenchLayoutController.session()
+    : _storageFile = null,
+      super(const WorkbenchLayout()) {
+    _restoreFuture = Future<void>.value();
+  }
+
+  final Future<File> Function()? _storageFile;
   late final Future<void> _restoreFuture;
   Timer? _saveDebounce;
 
@@ -104,13 +110,14 @@ class WorkbenchLayoutController extends StateNotifier<WorkbenchLayout> {
   }
 
   void _scheduleSave() {
+    if (_storageFile == null) return;
     _saveDebounce?.cancel();
     _saveDebounce = Timer(const Duration(milliseconds: 250), _persist);
   }
 
   Future<void> _restore() async {
     try {
-      final file = await _storageFile();
+      final file = await _storageFile!();
       if (!await file.exists()) return;
       final decoded =
           jsonDecode(await file.readAsString()) as Map<String, dynamic>;
@@ -132,7 +139,7 @@ class WorkbenchLayoutController extends StateNotifier<WorkbenchLayout> {
 
   Future<void> _persist() async {
     try {
-      final file = await _storageFile();
+      final file = await _storageFile!();
       await file.writeAsString(
         jsonEncode(<String, dynamic>{
           'paletteWidth': state.paletteWidth,

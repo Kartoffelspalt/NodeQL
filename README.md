@@ -178,6 +178,7 @@ an intentional local modification; commit or revert it as appropriate.
 - [Plugin SDK](docs/plugins/README.md)
 - [Translation guide](docs/localization/README.md)
 - [AI agent guide](docs/ai/README.md)
+- [Offline exam mode and school deployment](docs/EXAM_MODE.md)
 - [Release process](docs/RELEASING.md)
 - [Changelog](CHANGELOG.md)
 - [Trademark policy](TRADEMARKS.md)

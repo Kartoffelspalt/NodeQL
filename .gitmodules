@@ -1,3 +1,6 @@
 [submodule "workshop-admin"]
 	path = tools/workshop_admin
 	url = https://github.com/Kartoffelspalt/NodeQL-Workshop-Admin.git
+[submodule "nodeql-school"]
+	path = tools/nodeql_school
+	url = ../NodeQL-School.git
