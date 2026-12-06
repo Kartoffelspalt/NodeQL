@@ -1,16 +1,27 @@
+import AutomaticAssessmentConfiguration
 import Cocoa
 import FlutterMacOS
+import IOKit.ps
 import Sparkle
 
-class MainFlutterWindow: NSWindow {
+class MainFlutterWindow: NSWindow, AEAssessmentSessionDelegate {
   private var updaterController: SPUStandardUpdaterController?
   private var scopedUrls: [URL] = []
   private var menuChannel: FlutterMethodChannel?
   private var recentProjects: [(id: String, name: String)] = []
   private var recentSubmenu: NSMenu?
 
+  private var classroomMenu: NSMenu?
+  private var classroomSharingType: NSWindow.SharingType = .readOnly
+  private var assessment: AEAssessmentSession?
+  private var assessmentChannel: FlutterMethodChannel?
+  private var assessmentStarting: FlutterResult?
+  private var assessmentEnding: FlutterResult?
+
   override func awakeFromNib() {
-    let flutterViewController = FlutterViewController()
+    let project = FlutterDartProject()
+    project.dartEntrypointArguments = Array(CommandLine.arguments.dropFirst())
+    let flutterViewController = FlutterViewController(project: project)
     let windowFrame = self.frame
     self.contentViewController = flutterViewController
     let maximizedFrame = self.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? windowFrame
@@ -91,6 +102,29 @@ class MainFlutterWindow: NSWindow {
     menuChannel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else { return }
       switch call.method {
+      case "activateExam":
+        self.classroomMenu = NSApp.mainMenu
+        self.classroomSharingType = self.sharingType
+        NSApp.mainMenu = NSMenu()
+        self.sharingType = .none
+        result(true)
+      case "leaveExam":
+        NSApp.mainMenu = self.classroomMenu
+        self.classroomMenu = nil
+        self.sharingType = self.classroomSharingType
+        result(true)
+      case "examBootId":
+        var bootId = [CChar](repeating: 0, count: 64)
+        var size = bootId.count
+        let status = sysctlbyname("kern.bootsessionuuid", &bootId, &size, nil, 0)
+        if status == 0 && size > 1 {
+          result(String(cString: bootId))
+        } else {
+          result(FlutterError(code: "BOOT_ID_UNAVAILABLE", message: nil, details: nil))
+        }
+      case "examBatteryCritical":
+        let remainingSeconds = IOPSGetTimeRemainingEstimate()
+        result(remainingSeconds >= 0 && remainingSeconds <= 300)
       case "setRecentProjects":
         guard let args = call.arguments as? [String: Any],
               let items = args["items"] as? [[String: Any]] else {
@@ -111,11 +145,76 @@ class MainFlutterWindow: NSWindow {
 
     installProjectMenu()
     configureUpdater(messenger: flutterViewController.engine.binaryMessenger)
+    configureAssessment(messenger: flutterViewController.engine.binaryMessenger)
 
     super.awakeFromNib()
   }
 
+  private func configureAssessment(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "nodeql/exam_assessment", binaryMessenger: messenger)
+    assessmentChannel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else { return }
+      switch call.method {
+      case "begin":
+        guard self.assessment == nil else {
+          result(FlutterError(code: "ASSESSMENT_BUSY", message: nil, details: nil))
+          return
+        }
+        let session = AEAssessmentSession(configuration: AEAssessmentConfiguration())
+        session.delegate = self
+        self.assessment = session
+        self.assessmentStarting = result
+        session.begin()
+      case "end":
+        guard let session = self.assessment, session.isActive else {
+          result(nil)
+          return
+        }
+        self.assessmentEnding = result
+        session.end()
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  func assessmentSessionDidBegin(_ session: AEAssessmentSession) {
+    assessmentStarting?(nil)
+    assessmentStarting = nil
+  }
+
+  func assessmentSession(_ session: AEAssessmentSession, failedToBeginWithError error: Error) {
+    assessment = nil
+    assessmentStarting?(FlutterError(code: "ASSESSMENT_UNAVAILABLE", message: nil, details: nil))
+    assessmentStarting = nil
+  }
+
+  func assessmentSession(_ session: AEAssessmentSession, wasInterruptedWithError error: Error) {
+    assessmentChannel?.invokeMethod("interrupted", arguments: nil)
+    session.end()
+  }
+
+  func assessmentSessionDidEnd(_ session: AEAssessmentSession) {
+    assessment = nil
+    assessmentEnding?(nil)
+    assessmentEnding = nil
+  }
+
   private func configureUpdater(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "nodeql/macos_updater", binaryMessenger: messenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      if call.method == "startIfConfigured" {
+        self?.startUpdaterIfConfigured()
+        result(self?.updaterController != nil)
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  private func startUpdaterIfConfigured() {
+    guard updaterController == nil else { return }
     if let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
        let decodedKey = Data(base64Encoded: key), decodedKey.count == 32,
        let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String,
@@ -142,15 +241,6 @@ class MainFlutterWindow: NSWindow {
         automaticItem.target = self
         automaticItem.state = controller.updater.automaticallyDownloadsUpdates ? .on : .off
         appMenu.insertItem(automaticItem, at: index + 1)
-      }
-    }
-
-    let channel = FlutterMethodChannel(name: "nodeql/macos_updater", binaryMessenger: messenger)
-    channel.setMethodCallHandler { [weak self] call, result in
-      if call.method == "isEnabled" {
-        result(self?.updaterController != nil)
-      } else {
-        result(FlutterMethodNotImplemented)
       }
     }
   }

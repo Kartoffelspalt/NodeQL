@@ -4,6 +4,8 @@
   "revision": 1,
   "messages": {
     "app.name": "NodeQL",
+    "exam.transitionError": "Exam mode could not open. Check the current project's save location or contact your supervisor.",
+    "exam.title": "Exam mode",
     "licenses.title": "Licenses",
     "licenses.loadFailed": "The licenses could not be loaded. Please try again.",
     "licenses.retry": "Try again",

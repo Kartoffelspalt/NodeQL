@@ -58,7 +58,7 @@ class _UpdateCheckGateState extends State<UpdateCheckGate> {
     }
     const channel = MethodChannel('nodeql/macos_updater');
     try {
-      return await channel.invokeMethod<bool>('isEnabled') ?? false;
+      return await channel.invokeMethod<bool>('startIfConfigured') ?? false;
     } on MissingPluginException {
       return false;
     }

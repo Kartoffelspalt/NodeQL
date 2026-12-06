@@ -66,6 +66,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 import 'package:nodeql/core/platform/storage.dart';
 
+part 'exam_node_workspace.dart';
+
 const int _maxVisibleColumnSelections = 3;
 const String _appIconAsset = 'assets/appicon/iconv4dark.png';
 
@@ -417,7 +419,12 @@ Color _sqlColorForType(BlockType type) {
 }
 
 class WorkbenchPage extends ConsumerStatefulWidget {
-  const WorkbenchPage({super.key});
+  const WorkbenchPage({super.key, this.onOpenExam}) : _exam = null;
+
+  const WorkbenchPage._exam(this._exam) : onOpenExam = null;
+
+  final Future<void> Function()? onOpenExam;
+  final _ExamWorkbenchOptions? _exam;
 
   @override
   ConsumerState<WorkbenchPage> createState() => _WorkbenchPageState();
@@ -459,6 +466,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   List<Map<String, dynamic>> _recentProjects = <Map<String, dynamic>>[];
   Timer? _autosaveDebounce;
   bool _autosaveReady = false;
+  bool _openingExam = false;
   bool _projectLoadInProgress = false;
   Timer? _livePreviewDebounce;
   String _lastLivePreviewSql = '';
@@ -490,6 +498,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   @override
   void initState() {
     super.initState();
+    if (widget._exam != null) return;
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
     _menuChannel.setMethodCallHandler(_handleNativeMenuAction);
     if (!kIsWeb && ref.read(workshopAdminPanelProvider) == null) {
@@ -547,8 +556,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
 
   @override
   void dispose() {
-    HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
-    _menuChannel.setMethodCallHandler(null);
+    if (widget._exam == null) {
+      HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
+      _menuChannel.setMethodCallHandler(null);
+    }
     _autosaveDebounce?.cancel();
     _livePreviewDebounce?.cancel();
     _workspaceFocus.dispose();
@@ -676,13 +687,17 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
 
   @override
   Widget build(BuildContext context) {
-    final translationState = ref.watch(translationControllerProvider);
-    final catalog = translationState.catalog;
-    final locale = translationState.locale;
+    final exam = widget._exam;
+    final translationState = exam == null
+        ? ref.watch(translationControllerProvider)
+        : null;
+    final catalog = exam?.catalog ?? translationState!.catalog;
+    final locale = translationState?.locale ?? Locale(catalog.locale);
     final onboarding = _useDefaultOnboarding && _activeOnboarding != null
         ? _availableOnboarding(defaultNodeQlOnboarding(catalog))
         : _activeOnboarding;
-    if (!kIsWeb &&
+    if (exam == null &&
+        !kIsWeb &&
         (_workshopMode || ref.watch(workshopAdminPanelProvider) != null)) {
       return _WorkshopProviderScope(onExit: _exitWorkshop);
     }
@@ -691,27 +706,36 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     ref.watch(workspaceProvider.select((state) => state.revision));
     ref.watch(workspaceTabsProvider.select((state) => state.revision));
     final workspaceRoots = ref.read(workspaceProvider).roots;
-    final runtime = ref.watch(sqlRuntimeProvider);
+    final runtimeState = ref.watch(sqlRuntimeProvider);
+    final runtime = exam == null
+        ? runtimeState
+        : SqlRuntimeState(
+            schemas: runtimeState.schemas,
+            lastRows: exam.resultRows,
+            lastMessage: exam.resultMessage,
+          );
     final mode = ref.watch(sqlModeProvider);
     final columnLinkMode = ref.watch(
       workspaceProvider.select((state) => state.columnLinkMode),
     );
-    final pluginState = kIsWeb
+    final pluginState = kIsWeb || exam != null
         ? const PluginPaletteState()
         : ref.watch(pluginPaletteProvider);
-    final executionRoots = ref
-        .read(workspaceTabsProvider.notifier)
-        .executionRoots();
+    final executionRoots = exam == null
+        ? ref.read(workspaceTabsProvider.notifier).executionRoots()
+        : workspaceRoots;
     final compileResult = _compiler.compileWorkspace(
       executionRoots,
       pluginBlocks: pluginState.blocksByQualifiedId,
     );
     final sql = compileResult.sql;
-    _scheduleLivePreview(
-      sql,
-      runtime.dbPath,
-      requiresManualExecution: requiresManualSqlExecution(executionRoots),
-    );
+    if (exam == null) {
+      _scheduleLivePreview(
+        sql,
+        runtime.dbPath,
+        requiresManualExecution: requiresManualSqlExecution(executionRoots),
+      );
+    }
     final nodeDiagnostics = _nodeDiagnostics(
       catalog: catalog,
       mode: mode,
@@ -721,7 +745,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     );
     return Shortcuts(
       shortcuts: <ShortcutActivator, Intent>{
-        ...const <ShortcutActivator, Intent>{
+        if (exam == null) ...const <ShortcutActivator, Intent>{
           SingleActivator(LogicalKeyboardKey.keyS, meta: true):
               _SaveProjectIntent(),
           SingleActivator(LogicalKeyboardKey.keyS, control: true):
@@ -739,7 +763,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
           SingleActivator(LogicalKeyboardKey.keyS, control: true, shift: true):
               _SaveProjectAsIntent(),
         },
-        if (!_showCustomSqlEditor) ...const <ShortcutActivator, Intent>{
+        if (!_showCustomSqlEditor &&
+            (exam?.enabled ?? true)) ...const <ShortcutActivator, Intent>{
           SingleActivator(LogicalKeyboardKey.tab, control: true):
               _CycleWorkspaceTabIntent(),
           SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true):
@@ -748,30 +773,32 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       },
       child: Actions(
         actions: <Type, Action<Intent>>{
-          _SaveProjectIntent: CallbackAction<_SaveProjectIntent>(
-            onInvoke: (_) {
-              unawaited(_saveProject(context));
-              return null;
-            },
-          ),
-          _NewProjectIntent: CallbackAction<_NewProjectIntent>(
-            onInvoke: (_) {
-              unawaited(_newProject(context));
-              return null;
-            },
-          ),
-          _OpenProjectIntent: CallbackAction<_OpenProjectIntent>(
-            onInvoke: (_) {
-              unawaited(_openProject(context));
-              return null;
-            },
-          ),
-          _SaveProjectAsIntent: CallbackAction<_SaveProjectAsIntent>(
-            onInvoke: (_) {
-              unawaited(_saveProjectAs(context));
-              return null;
-            },
-          ),
+          if (exam == null) ...{
+            _SaveProjectIntent: CallbackAction<_SaveProjectIntent>(
+              onInvoke: (_) {
+                unawaited(_saveProject(context));
+                return null;
+              },
+            ),
+            _NewProjectIntent: CallbackAction<_NewProjectIntent>(
+              onInvoke: (_) {
+                unawaited(_newProject(context));
+                return null;
+              },
+            ),
+            _OpenProjectIntent: CallbackAction<_OpenProjectIntent>(
+              onInvoke: (_) {
+                unawaited(_openProject(context));
+                return null;
+              },
+            ),
+            _SaveProjectAsIntent: CallbackAction<_SaveProjectAsIntent>(
+              onInvoke: (_) {
+                unawaited(_saveProjectAs(context));
+                return null;
+              },
+            ),
+          },
           _CycleWorkspaceTabIntent: CallbackAction<_CycleWorkspaceTabIntent>(
             onInvoke: (intent) {
               if (ref.read(workspaceProvider).draggingId == null &&
@@ -794,7 +821,9 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                   children: [
                     _TopBar(
                       catalog: catalog,
-                      languageChoices: translationState.languageChoices,
+                      examTitle: exam?.title,
+                      languageChoices:
+                          translationState?.languageChoices ?? const [],
                       localeCode: locale.toLanguageTag(),
                       onLocale: (code) => ref
                           .read(translationControllerProvider.notifier)
@@ -807,46 +836,67 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                           : null,
                       canBrowseDb: runtime.dbPath != null,
                       onBrowseDb: () => unawaited(_openDatabaseBrowser()),
-                      onExecuteGuarded: () {
-                        if (compileResult.sql.trim().isEmpty) {
-                          ref
-                              .read(sqlRuntimeProvider.notifier)
-                              .setMessage(
-                                compileResult.warnings.isEmpty
-                                    ? catalog.text('runtime.noExecutable')
-                                    : _visibleCompileWarnings(
-                                        catalog: catalog,
-                                        mode: mode,
-                                        warnings: compileResult.warnings,
+                      examActions: exam?.toolbarActions,
+                      onExecuteGuarded: exam != null
+                          ? exam.enabled &&
+                                    exam.onRun != null &&
+                                    sql.trim().isNotEmpty
+                                ? () => exam.onRun!(sql.trim())
+                                : null
+                          : () {
+                              if (compileResult.sql.trim().isEmpty) {
+                                ref
+                                    .read(sqlRuntimeProvider.notifier)
+                                    .setMessage(
+                                      compileResult.warnings.isEmpty
+                                          ? catalog.text('runtime.noExecutable')
+                                          : _visibleCompileWarnings(
+                                              catalog: catalog,
+                                              mode: mode,
+                                              warnings: compileResult.warnings,
+                                            ),
+                                    );
+                                return;
+                              }
+                              ref
+                                  .read(sqlRuntimeProvider.notifier)
+                                  .executeProgram(compileResult.program);
+                              if (compileResult.warnings.isNotEmpty) {
+                                ref
+                                    .read(sqlRuntimeProvider.notifier)
+                                    .setMessage(
+                                      catalog.text(
+                                        'runtime.executedWithWarnings',
+                                        {
+                                          'warnings': _visibleCompileWarnings(
+                                            catalog: catalog,
+                                            mode: mode,
+                                            warnings: compileResult.warnings,
+                                          ),
+                                        },
                                       ),
-                              );
-                          return;
-                        }
-                        ref
-                            .read(sqlRuntimeProvider.notifier)
-                            .executeProgram(compileResult.program);
-                        if (compileResult.warnings.isNotEmpty) {
-                          ref
-                              .read(sqlRuntimeProvider.notifier)
-                              .setMessage(
-                                catalog.text('runtime.executedWithWarnings', {
-                                  'warnings': _visibleCompileWarnings(
-                                    catalog: catalog,
-                                    mode: mode,
-                                    warnings: compileResult.warnings,
-                                  ),
-                                }),
-                              );
-                        }
-                      },
+                                    );
+                              }
+                            },
                       columnLinkMode: columnLinkMode,
-                      onColumnLinkModeChanged: () => ref
-                          .read(workspaceProvider.notifier)
-                          .setColumnLinkMode(!columnLinkMode),
+                      onColumnLinkModeChanged: exam?.enabled == false
+                          ? null
+                          : () => ref
+                                .read(workspaceProvider.notifier)
+                                .setColumnLinkMode(!columnLinkMode),
                       mode: mode,
                       onModeChanged: (next) =>
                           ref.read(sqlModeProvider.notifier).setMode(next),
-                      onSettings: () => _openSettings(context),
+                      onSettings: exam == null
+                          ? () => _openSettings(context)
+                          : exam.onSettings,
+                      showExamEntry: widget.onOpenExam != null,
+                      onOpenExam:
+                          _autosaveReady &&
+                              !_openingExam &&
+                              !_projectLoadInProgress
+                          ? _openExamMode
+                          : null,
                       onOnboarding: _startDefaultOnboarding,
                       databaseToolsKey:
                           _onboardingTargetKeys[OnboardingTarget
@@ -888,7 +938,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                 RuntimePanelLayoutMode.previewBottom =>
                                   runtimeExtents.$2,
                               };
-                          return Stack(
+                          final editor = Stack(
                             children: [
                               Positioned(
                                 top: 0,
@@ -966,6 +1016,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                                         ),
                                                     defaults: defaults,
                                                   );
+                                                  if (exam != null) {
+                                                    _workspaceFocus
+                                                        .requestFocus();
+                                                  }
                                                 },
                                               ),
                                             ),
@@ -1024,10 +1078,14 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                                                 _workspaceTabsHeight,
                                                             diagnostics:
                                                                 nodeDiagnostics,
-                                                            onSaveProject: () =>
-                                                                _saveProject(
-                                                                  context,
-                                                                ),
+                                                            onSaveProject:
+                                                                exam == null
+                                                                ? () =>
+                                                                      _saveProject(
+                                                                        context,
+                                                                      )
+                                                                : exam.onSave ??
+                                                                      () async {},
                                                           ),
                                                         ),
                                                       ],
@@ -1064,6 +1122,11 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                               ),
                             ],
                           );
+                          return exam?.enabled == false
+                              ? ExcludeFocus(
+                                  child: IgnorePointer(child: editor),
+                                )
+                              : editor;
                         },
                       ),
                     ),
@@ -1292,7 +1355,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         await _loadWebDemoProject();
       }
     } finally {
-      if (mounted) _autosaveReady = true;
+      if (mounted) setState(() => _autosaveReady = true);
     }
   }
 
@@ -1343,7 +1406,33 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     );
   }
 
-  Future<void> _writeAutosave() async {
+  Future<void> _openExamMode() async {
+    final openExam = widget.onOpenExam;
+    if (openExam == null || _openingExam || _projectLoadInProgress) return;
+    setState(() => _openingExam = true);
+    try {
+      await _pendingSave;
+      if (!mounted) return;
+      if (_autosaveEnabledForProject) {
+        _autosaveDebounce?.cancel();
+        await _writeAutosave(reportFailure: true);
+      } else {
+        await _saveProject(context);
+        if (_activeProjectPath == null) return;
+      }
+      if (mounted) await openExam();
+    } catch (_) {
+      if (!mounted) return;
+      final catalog = ref.read(translationControllerProvider).catalog;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(catalog.text('exam.transitionError'))),
+      );
+    } finally {
+      if (mounted) setState(() => _openingExam = false);
+    }
+  }
+
+  Future<void> _writeAutosave({bool reportFailure = false}) async {
     if (!_autosaveEnabledForProject || _projectLoadInProgress) return;
     // Snapshot both the project identity and its contents before the first
     // await. A project can be switched while the support directory is being
@@ -1359,6 +1448,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       );
       await autosave.writeAsString(payload, flush: true);
     } catch (_) {
+      if (reportFailure) rethrow;
       // Autosave is best-effort. A later workspace change retries the write.
     }
   }
@@ -5049,9 +5139,31 @@ class _WorkshopGuideStep extends StatelessWidget {
   }
 }
 
+class _ExamTitleLabel extends StatelessWidget {
+  const _ExamTitleLabel(this.name);
+
+  final String name;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: name,
+    excludeFromSemantics: true,
+    child: Text(
+      name,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+        color: NodeQlWorkbenchColors.of(context).topBarForeground,
+        fontWeight: FontWeight.w600,
+      ),
+    ),
+  );
+}
+
 class _TopBar extends StatelessWidget {
   const _TopBar({
     required this.catalog,
+    this.examTitle,
     required this.languageChoices,
     required this.localeCode,
     required this.onLocale,
@@ -5066,14 +5178,18 @@ class _TopBar extends StatelessWidget {
     required this.mode,
     required this.onModeChanged,
     required this.onSettings,
+    required this.showExamEntry,
+    required this.onOpenExam,
     required this.onOnboarding,
     required this.databaseToolsKey,
     required this.workshopKey,
     required this.onWorkshop,
     required this.onDiagnostics,
+    this.examActions,
   });
 
   final TranslationCatalog catalog;
+  final String? examTitle;
   final List<SupportedLanguage> languageChoices;
   final String localeCode;
   final ValueChanged<String> onLocale;
@@ -5082,22 +5198,26 @@ class _TopBar extends StatelessWidget {
   final String? mountedDatabaseName;
   final bool canBrowseDb;
   final VoidCallback onBrowseDb;
-  final VoidCallback onExecuteGuarded;
+  final VoidCallback? onExecuteGuarded;
   final bool columnLinkMode;
-  final VoidCallback onColumnLinkModeChanged;
+  final VoidCallback? onColumnLinkModeChanged;
   final SqlAbstractionMode mode;
   final ValueChanged<SqlAbstractionMode> onModeChanged;
-  final VoidCallback onSettings;
+  final VoidCallback? onSettings;
+  final bool showExamEntry;
+  final VoidCallback? onOpenExam;
   final VoidCallback onOnboarding;
   final Key databaseToolsKey;
   final Key workshopKey;
   final VoidCallback onWorkshop;
   final VoidCallback onDiagnostics;
+  final List<Widget>? examActions;
 
   @override
   Widget build(BuildContext context) {
     final workbenchColors = NodeQlWorkbenchColors.of(context);
     final surfaceStyle = NodeQlSurfaceStyle.of(context);
+    final exam = examActions != null;
     return Container(
       height: _workbenchToolbarHeight,
       padding: const EdgeInsets.symmetric(horizontal: NodeQlDesign.space4),
@@ -5113,95 +5233,128 @@ class _TopBar extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
+          if (exam) ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(surfaceStyle.radiusSmall),
+              child: const _NodeQlAppIcon(size: 36),
+            ),
+            const SizedBox(width: NodeQlDesign.space2),
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: math.min(240, MediaQuery.sizeOf(context).width * .20),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(
-                      surfaceStyle.radiusSmall,
-                    ),
-                    child: const _NodeQlAppIcon(size: 36),
-                  ),
-                  const SizedBox(width: NodeQlDesign.space2),
                   Text(
                     catalog.text('app.name'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleLarge?.copyWith(
                       color: workbenchColors.topBarForeground,
                       fontWeight: FontWeight.w800,
                     ),
                   ),
-                  const SizedBox(width: NodeQlDesign.space4),
+                  _ExamTitleLabel(examTitle ?? catalog.text('exam.title')),
+                ],
+              ),
+            ),
+            const SizedBox(width: NodeQlDesign.space4),
+          ],
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  if (!exam) ...[
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(
+                        surfaceStyle.radiusSmall,
+                      ),
+                      child: const _NodeQlAppIcon(size: 36),
+                    ),
+                    const SizedBox(width: NodeQlDesign.space2),
+                    Text(
+                      catalog.text('app.name'),
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        color: workbenchColors.topBarForeground,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(width: NodeQlDesign.space4),
+                  ],
                   KeyedSubtree(
                     key: databaseToolsKey,
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Tooltip(
-                          message: catalog.text('toolbar.mountDatabase'),
-                          child: NodeQlBrutalPressable(
-                            child: OutlinedButton.icon(
-                              onPressed: onPickDb,
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor:
-                                    workbenchColors.topBarForeground,
-                                side: BorderSide(
-                                  color: workbenchColors.border,
-                                  width: surfaceStyle.borderWidth,
-                                ),
-                              ),
-                              icon: const Icon(
-                                Icons.storage_outlined,
-                                size: 18,
-                              ),
-                              label: ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  maxWidth: 160,
-                                ),
-                                child: Text(
-                                  mountedDatabaseName ??
-                                      catalog.text('toolbar.mountDatabase'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: NodeQlDesign.space2),
-                        _DesktopFeatureGate(
-                          featureName: catalog.text('toolbar.browseDatabase'),
-                          catalog: catalog,
-                          builder: (showNotice) => Tooltip(
-                            message: catalog.text('toolbar.browseDatabase'),
+                        if (!exam) ...[
+                          Tooltip(
+                            message: catalog.text('toolbar.mountDatabase'),
                             child: NodeQlBrutalPressable(
-                              child: OutlinedButton(
-                                key: const ValueKey<String>(
-                                  'open-database-browser',
-                                ),
-                                onPressed:
-                                    showNotice ??
-                                    (canBrowseDb ? onBrowseDb : null),
+                              child: OutlinedButton.icon(
+                                onPressed: onPickDb,
                                 style: OutlinedButton.styleFrom(
                                   foregroundColor:
                                       workbenchColors.topBarForeground,
-                                  fixedSize: const Size(44, 40),
-                                  padding: EdgeInsets.zero,
                                   side: BorderSide(
                                     color: workbenchColors.border,
                                     width: surfaceStyle.borderWidth,
                                   ),
                                 ),
-                                child: const Icon(
-                                  Icons.table_chart_outlined,
+                                icon: const Icon(
+                                  Icons.storage_outlined,
                                   size: 18,
+                                ),
+                                label: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 160,
+                                  ),
+                                  child: Text(
+                                    mountedDatabaseName ??
+                                        catalog.text('toolbar.mountDatabase'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: NodeQlDesign.space2),
+                          const SizedBox(width: NodeQlDesign.space2),
+                          _DesktopFeatureGate(
+                            featureName: catalog.text('toolbar.browseDatabase'),
+                            catalog: catalog,
+                            builder: (showNotice) => Tooltip(
+                              message: catalog.text('toolbar.browseDatabase'),
+                              child: NodeQlBrutalPressable(
+                                child: OutlinedButton(
+                                  key: const ValueKey<String>(
+                                    'open-database-browser',
+                                  ),
+                                  onPressed:
+                                      showNotice ??
+                                      (canBrowseDb ? onBrowseDb : null),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor:
+                                        workbenchColors.topBarForeground,
+                                    fixedSize: const Size(44, 40),
+                                    padding: EdgeInsets.zero,
+                                    side: BorderSide(
+                                      color: workbenchColors.border,
+                                      width: surfaceStyle.borderWidth,
+                                    ),
+                                  ),
+                                  child: const Icon(
+                                    Icons.table_chart_outlined,
+                                    size: 18,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: NodeQlDesign.space2),
+                        ],
                         NodeQlBrutalPressable(
                           radius: surfaceStyle.radiusMedium,
                           child: FilledButton.icon(
@@ -5212,7 +5365,11 @@ class _TopBar extends StatelessWidget {
                               Icons.play_arrow_rounded,
                               size: 19,
                             ),
-                            label: Text(catalog.text('toolbar.runSql')),
+                            label: Text(
+                              catalog.text(
+                                exam ? 'exam.runSql' : 'toolbar.runSql',
+                              ),
+                            ),
                           ),
                         ),
                       ],
@@ -5236,104 +5393,117 @@ class _TopBar extends StatelessWidget {
                     icon: const Icon(Icons.format_paint_outlined),
                   ),
                   const SizedBox(width: NodeQlDesign.space1),
-                  SegmentedButton<SqlAbstractionMode>(
-                    key: const ValueKey<String>('workbench-sql-mode'),
-                    style: NodeQlDesign.modeSegmentedButtonStyle(context),
-                    segments: [
-                      ButtonSegment(
-                        value: SqlAbstractionMode.simple,
-                        label: Text(catalog.text('toolbar.simple')),
-                      ),
-                      ButtonSegment(
-                        value: SqlAbstractionMode.advanced,
-                        label: Text(catalog.text('toolbar.advanced')),
-                      ),
-                    ],
-                    selected: <SqlAbstractionMode>{mode},
-                    onSelectionChanged: (selection) =>
-                        onModeChanged(selection.first),
-                  ),
+                  if (!exam)
+                    SegmentedButton<SqlAbstractionMode>(
+                      key: const ValueKey<String>('workbench-sql-mode'),
+                      style: NodeQlDesign.modeSegmentedButtonStyle(context),
+                      segments: [
+                        ButtonSegment(
+                          value: SqlAbstractionMode.simple,
+                          label: Text(catalog.text('toolbar.simple')),
+                        ),
+                        ButtonSegment(
+                          value: SqlAbstractionMode.advanced,
+                          label: Text(catalog.text('toolbar.advanced')),
+                        ),
+                      ],
+                      selected: <SqlAbstractionMode>{mode},
+                      onSelectionChanged: (selection) =>
+                          onModeChanged(selection.first),
+                    ),
                   const SizedBox(width: NodeQlDesign.space2),
+                  if (exam) ...examActions!,
                 ],
               ),
             ),
           ),
           const SizedBox(width: NodeQlDesign.space2),
-          Row(
-            key: const ValueKey('toolbar-language-controls'),
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              DropdownButton<String>(
-                key: const ValueKey('toolbar-language-selector'),
-                value: localeCode,
-                dropdownColor: workbenchColors.panelElevated,
-                iconEnabledColor: workbenchColors.topBarForeground,
-                underline: const SizedBox.shrink(),
-                style: TextStyle(color: workbenchColors.topBarForeground),
-                items: languageChoices
-                    .map(
-                      (l) => DropdownMenuItem(
-                        value: l.code,
-                        child: Text(
-                          l.nativeName,
-                          style: TextStyle(
-                            color: workbenchColors.topBarForeground,
+          if (!exam) ...[
+            Row(
+              key: const ValueKey('toolbar-language-controls'),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButton<String>(
+                  key: const ValueKey('toolbar-language-selector'),
+                  value: localeCode,
+                  dropdownColor: workbenchColors.panelElevated,
+                  iconEnabledColor: workbenchColors.topBarForeground,
+                  underline: const SizedBox.shrink(),
+                  style: TextStyle(color: workbenchColors.topBarForeground),
+                  items: languageChoices
+                      .map(
+                        (l) => DropdownMenuItem(
+                          value: l.code,
+                          child: Text(
+                            l.nativeName,
+                            style: TextStyle(
+                              color: workbenchColors.topBarForeground,
+                            ),
                           ),
                         ),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (v) {
-                  if (v != null) onLocale(v);
-                },
-              ),
-              IconButton(
-                key: const ValueKey('toolbar-manage-languages'),
-                tooltip: catalog.text('languages.title'),
-                color: workbenchColors.topBarForeground,
-                onPressed: onManageLanguages,
-                icon: const Icon(Icons.download_outlined),
-              ),
-            ],
-          ),
-          IconButton(
-            key: const ValueKey<String>('open-onboarding'),
-            onPressed: onOnboarding,
-            tooltip: catalog.text('toolbar.onboarding'),
-            color: workbenchColors.topBarForeground,
-            icon: const Icon(Icons.help_outline_rounded),
-          ),
+                      )
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) onLocale(v);
+                  },
+                ),
+                IconButton(
+                  key: const ValueKey('toolbar-manage-languages'),
+                  tooltip: catalog.text('languages.title'),
+                  color: workbenchColors.topBarForeground,
+                  onPressed: onManageLanguages,
+                  icon: const Icon(Icons.download_outlined),
+                ),
+              ],
+            ),
+            IconButton(
+              key: const ValueKey<String>('open-onboarding'),
+              onPressed: onOnboarding,
+              tooltip: catalog.text('toolbar.onboarding'),
+              color: workbenchColors.topBarForeground,
+              icon: const Icon(Icons.help_outline_rounded),
+            ),
+          ],
           IconButton(
             onPressed: onSettings,
             tooltip: catalog.text('toolbar.settings'),
             color: workbenchColors.topBarForeground,
             icon: const Icon(Icons.settings),
           ),
+          if (showExamEntry)
+            IconButton(
+              key: const ValueKey<String>('open-exam-mode'),
+              onPressed: onOpenExam,
+              tooltip: catalog.text('exam.title'),
+              color: workbenchColors.topBarForeground,
+              icon: const Icon(Icons.assignment_outlined),
+            ),
           const SizedBox(width: NodeQlDesign.space2),
-          _DesktopFeatureGate(
-            featureName: catalog.text('toolbar.workshop'),
-            catalog: catalog,
-            builder: (showNotice) => KeyedSubtree(
-              key: workshopKey,
-              child: NodeQlBrutalPressable(
-                radius: surfaceStyle.radiusMedium,
-                child: FilledButton.icon(
-                  key: const ValueKey('open-workshop'),
-                  onPressed: showNotice ?? onWorkshop,
-                  style: _nodeQlFilledButtonCornerStyle(context).copyWith(
-                    padding: const WidgetStatePropertyAll(
-                      EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+          if (!exam)
+            _DesktopFeatureGate(
+              featureName: catalog.text('toolbar.workshop'),
+              catalog: catalog,
+              builder: (showNotice) => KeyedSubtree(
+                key: workshopKey,
+                child: NodeQlBrutalPressable(
+                  radius: surfaceStyle.radiusMedium,
+                  child: FilledButton.icon(
+                    key: const ValueKey('open-workshop'),
+                    onPressed: showNotice ?? onWorkshop,
+                    style: _nodeQlFilledButtonCornerStyle(context).copyWith(
+                      padding: const WidgetStatePropertyAll(
+                        EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+                      ),
+                      textStyle: const WidgetStatePropertyAll(
+                        TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                      ),
                     ),
-                    textStyle: const WidgetStatePropertyAll(
-                      TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                    ),
+                    icon: const Icon(Icons.school_rounded, size: 22),
+                    label: Text(catalog.text('toolbar.workshop')),
                   ),
-                  icon: const Icon(Icons.school_rounded, size: 22),
-                  label: Text(catalog.text('toolbar.workshop')),
                 ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -5747,9 +5917,19 @@ class _PaletteState extends State<_Palette> {
     final surfaceStyle = NodeQlSurfaceStyle.of(context);
     final tileWidth = (widget.width - 32).clamp(160.0, 500.0);
     final query = _query.trim().toLowerCase();
-    final sourceBlocks = query.isEmpty
+    final candidates = query.isEmpty
         ? _blocksForCategory(widget.category)
         : _allSearchableBlocks();
+    final sourceBlocks = _ExamNodePolicy.maybeOf(context) == null
+        ? candidates
+        : candidates
+              .where(
+                (block) =>
+                    _examBlockTypes.contains(block.type) &&
+                    (widget.category == SqlPaletteCategory.dataTypes ||
+                        block.type != BlockType.sqlText),
+              )
+              .toList(growable: false);
     final blocks = query.isEmpty
         ? sourceBlocks
         : sourceBlocks
@@ -5773,6 +5953,9 @@ class _PaletteState extends State<_Palette> {
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
             child: TextField(
+              contextMenuBuilder: _nodeInputContextMenu,
+              enableIMEPersonalizedLearning:
+                  _ExamNodePolicy.maybeOf(context) == null,
               onChanged: (value) => setState(() => _query = value),
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
               decoration: InputDecoration(
@@ -7025,6 +7208,7 @@ class _WorkspaceTabsBarState extends ConsumerState<_WorkspaceTabsBar> {
   @override
   Widget build(BuildContext context) {
     final catalog = widget.catalog;
+    final exam = _ExamNodePolicy.maybeOf(context) != null;
     ref.listen(
       workspaceTabsProvider.select((state) => state.activeTabId),
       (_, _) => _revealActiveTab(),
@@ -7054,52 +7238,53 @@ class _WorkspaceTabsBarState extends ConsumerState<_WorkspaceTabsBar> {
       ),
       child: Row(
         children: [
-          PopupMenuButton<WorkspaceExecutionMode>(
-            key: const ValueKey<String>('workspace-execution-mode'),
-            tooltip:
-                '${catalog.text('tabs.executionMode')}\n'
-                '${catalog.text(tabsState.executionMode == WorkspaceExecutionMode.allTabs ? 'tabs.runAll' : 'tabs.runCurrent')}',
-            initialValue: tabsState.executionMode,
-            onSelected: (mode) {
-              controller.setExecutionMode(mode);
-              widget.onWorkspaceSelected?.call();
-            },
-            itemBuilder: (context) => [
-              for (final mode in WorkspaceExecutionMode.values)
-                CheckedPopupMenuItem<WorkspaceExecutionMode>(
-                  key: ValueKey<String>('workspace-execution-${mode.name}'),
-                  value: mode,
-                  checked: tabsState.executionMode == mode,
-                  child: Text(
-                    catalog.text(
-                      mode == WorkspaceExecutionMode.allTabs
-                          ? 'tabs.runAll'
-                          : 'tabs.runCurrent',
+          if (!exam)
+            PopupMenuButton<WorkspaceExecutionMode>(
+              key: const ValueKey<String>('workspace-execution-mode'),
+              tooltip:
+                  '${catalog.text('tabs.executionMode')}\n'
+                  '${catalog.text(tabsState.executionMode == WorkspaceExecutionMode.allTabs ? 'tabs.runAll' : 'tabs.runCurrent')}',
+              initialValue: tabsState.executionMode,
+              onSelected: (mode) {
+                controller.setExecutionMode(mode);
+                widget.onWorkspaceSelected?.call();
+              },
+              itemBuilder: (context) => [
+                for (final mode in WorkspaceExecutionMode.values)
+                  CheckedPopupMenuItem<WorkspaceExecutionMode>(
+                    key: ValueKey<String>('workspace-execution-${mode.name}'),
+                    value: mode,
+                    checked: tabsState.executionMode == mode,
+                    child: Text(
+                      catalog.text(
+                        mode == WorkspaceExecutionMode.allTabs
+                            ? 'tabs.runAll'
+                            : 'tabs.runCurrent',
+                      ),
                     ),
                   ),
+              ],
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      tabsState.executionMode == WorkspaceExecutionMode.allTabs
+                          ? Icons.low_priority_rounded
+                          : Icons.play_arrow_rounded,
+                      size: 20,
+                      color: colors.muted,
+                    ),
+                    Icon(
+                      Icons.arrow_drop_down_rounded,
+                      size: 18,
+                      color: colors.muted,
+                    ),
+                  ],
                 ),
-            ],
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    tabsState.executionMode == WorkspaceExecutionMode.allTabs
-                        ? Icons.low_priority_rounded
-                        : Icons.play_arrow_rounded,
-                    size: 20,
-                    color: colors.muted,
-                  ),
-                  Icon(
-                    Icons.arrow_drop_down_rounded,
-                    size: 18,
-                    color: colors.muted,
-                  ),
-                ],
               ),
             ),
-          ),
           Expanded(
             child: ReorderableListView.builder(
               scrollDirection: Axis.horizontal,
@@ -7327,14 +7512,19 @@ class _WorkspaceTabsBarState extends ConsumerState<_WorkspaceTabsBar> {
           ),
           IconButton(
             key: const ValueKey<String>('workspace-tab-add'),
-            onPressed: () {
-              controller.addTab(
-                name: catalog.text('tabs.defaultName', {
-                  'number': '${tabsState.tabs.length + 1}',
-                }),
-              );
-              widget.onWorkspaceSelected?.call();
-            },
+            onPressed:
+                exam &&
+                    tabsState.tabs.length >=
+                        WorkspaceTabsController.maxProjectTabs
+                ? null
+                : () {
+                    controller.addTab(
+                      name: catalog.text('tabs.defaultName', {
+                        'number': '${tabsState.tabs.length + 1}',
+                      }),
+                    );
+                    widget.onWorkspaceSelected?.call();
+                  },
             tooltip: catalog.text('tabs.add'),
             icon: const Icon(Icons.add_rounded),
           ),
@@ -7411,6 +7601,8 @@ class _RenameWorkspaceTabDialogState extends State<_RenameWorkspaceTabDialog> {
       controller: _controller,
       autofocus: true,
       maxLength: 80,
+      contextMenuBuilder: _nodeInputContextMenu,
+      enableIMEPersonalizedLearning: _ExamNodePolicy.maybeOf(context) == null,
       textInputAction: TextInputAction.done,
       decoration: InputDecoration(labelText: widget.catalog.text('tabs.name')),
       onChanged: (value) => setState(() => _draft = value),
@@ -7467,6 +7659,7 @@ class _WorkspaceCanvas extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final exam = _ExamNodePolicy.maybeOf(context);
     final controller = ref.read(workspaceProvider.notifier);
     void refreshRenderedLayout(Object? _, Object? _) {
       // Node sizes depend on the translated label and the chosen SQL mode.
@@ -7476,12 +7669,14 @@ class _WorkspaceCanvas extends ConsumerWidget {
       });
     }
 
-    ref.listen(
-      translationControllerProvider.select(
-        (state) => (state.locale, state.installed, state.catalog.direction),
-      ),
-      refreshRenderedLayout,
-    );
+    if (exam == null) {
+      ref.listen(
+        translationControllerProvider.select(
+          (state) => (state.locale, state.installed, state.catalog.direction),
+        ),
+        refreshRenderedLayout,
+      );
+    }
     ref.listen(sqlModeProvider, refreshRenderedLayout);
     // Structural edits rebuild the list of block elements. Pointer movement is
     // intentionally excluded here: each block subscribes to its own visual
@@ -7532,6 +7727,7 @@ class _WorkspaceCanvas extends ConsumerWidget {
                     null) {
               return KeyEventResult.ignored;
             }
+            // These shortcuts use the workspace controller's in-memory clipboard.
             if (event.logicalKey == LogicalKeyboardKey.keyC) {
               controller.copySelected();
             } else {
@@ -7679,7 +7875,9 @@ class _WorkspaceCanvas extends ConsumerWidget {
                   child: SingleChildScrollView(
                     child: _ColumnLinkManagerCard(
                       link: selectedColumnLink,
-                      catalog: ref.watch(translationControllerProvider).catalog,
+                      catalog:
+                          exam?.catalog ??
+                          ref.watch(translationControllerProvider).catalog,
                       mode: ref.watch(sqlModeProvider),
                       sourceColor: ropeColors.source,
                       targetColor: ropeColors.target,
@@ -8232,7 +8430,9 @@ Future<void> _handleDeleteWithRootConfirmation(
   BuildContext context,
   WidgetRef ref,
 ) async {
-  final catalog = ref.read(translationControllerProvider).catalog;
+  final catalog =
+      _ExamNodePolicy.maybeOf(context)?.catalog ??
+      ref.read(translationControllerProvider).catalog;
   final workspace = ref.read(workspaceProvider);
   final selectedIds = workspace.selectedBlockIds.isNotEmpty
       ? workspace.selectedBlockIds
@@ -8558,6 +8758,11 @@ class _PointerWorkspaceLayerState
           return;
         }
         if (_secondaryPending) {
+          if (_ExamNodePolicy.maybeOf(context) != null) {
+            _secondaryPending = false;
+            _secondaryDownWorld = null;
+            return;
+          }
           final world = _secondaryDownWorld ?? _toWorld(event.localPosition);
           final link = engine.columnLinkAt(world);
           if (link != null) {
@@ -8624,6 +8829,10 @@ class _PointerWorkspaceLayerState
           final world = _toWorld(event.localPosition);
           if (!engine.selectColumnLinkAt(world)) {
             engine.selectAtWithMode(world, append: append);
+          }
+          if (_ExamNodePolicy.maybeOf(context) != null) {
+            // The palette search can release focus after the pointer-down event.
+            widget.focusNode.requestFocus();
           }
           _primaryPending = false;
           _primaryDownOnColumnLink = false;
@@ -8825,12 +9034,17 @@ class _NodeView extends ConsumerWidget {
     final engine = ref.read(workspaceProvider.notifier);
     final mode = ref.watch(sqlModeProvider);
     final runtime = ref.watch(sqlRuntimeProvider);
-    final translations = ref.watch(translationControllerProvider);
-    final localeCode = translations.locale.languageCode;
-    final catalog = translations.catalog;
+    final exam = _ExamNodePolicy.maybeOf(context);
+    final catalog =
+        exam?.catalog ?? ref.watch(translationControllerProvider).catalog;
+    final localeCode =
+        exam?.catalog.locale ??
+        ref.watch(translationControllerProvider).locale.languageCode;
     final pluginBlock = pluginBlockForNode(
       node,
-      kIsWeb ? const PluginPaletteState() : ref.watch(pluginPaletteProvider),
+      kIsWeb || exam != null
+          ? const PluginPaletteState()
+          : ref.watch(pluginPaletteProvider),
     );
     final color = pluginBlock == null
         ? _colorForNodeType(node.type)
@@ -9417,7 +9631,7 @@ class _NodeView extends ConsumerWidget {
   }) async {
     final reporter = slot.reporter;
     if (reporter == null) return;
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
     final nestedKey = primaryReporterInputKey(reporter.type);
     final nestedReporter = nestedKey == null
         ? null
@@ -9444,6 +9658,7 @@ class _NodeView extends ConsumerWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               TextField(
+                contextMenuBuilder: _nodeInputContextMenu,
                 controller: expressionController,
                 enabled: nestedReporter == null,
                 decoration: InputDecoration(
@@ -9452,6 +9667,7 @@ class _NodeView extends ConsumerWidget {
               ),
               const SizedBox(height: 12),
               TextField(
+                contextMenuBuilder: _nodeInputContextMenu,
                 controller: aliasController,
                 autofocus: true,
                 decoration: const InputDecoration(labelText: 'Alias'),
@@ -9664,6 +9880,7 @@ class _NodeView extends ConsumerWidget {
                 : catalog.text('editor.value'),
           ),
           content: TextField(
+            contextMenuBuilder: _nodeInputContextMenu,
             controller: controller,
             autofocus: true,
             minLines: 1,
@@ -10194,7 +10411,7 @@ class _NodeView extends ConsumerWidget {
     BlockNode node,
     WorkspaceController engine,
   ) async {
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
     final key = _inputKey(node);
     if (key == null) return;
 
@@ -10203,6 +10420,7 @@ class _NodeView extends ConsumerWidget {
       context: context,
       builder: (context) => AlertDialog(
         content: TextField(
+          contextMenuBuilder: _nodeInputContextMenu,
           controller: controller,
           keyboardType: TextInputType.number,
         ),
@@ -10235,7 +10453,7 @@ class _NodeView extends ConsumerWidget {
     required SqlRuntimeState runtime,
     required String localeCode,
   }) async {
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
     final mappedKey = sqlInputKey(slotKey);
     if (node.type == BlockType.sqlFunction && mappedKey == 'function') {
       await _editSqliteFunctionNode(
@@ -10325,6 +10543,7 @@ class _NodeView extends ConsumerWidget {
       context: context,
       builder: (context) => AlertDialog(
         content: TextField(
+          contextMenuBuilder: _nodeInputContextMenu,
           controller: controller,
           keyboardType: multiline ? TextInputType.multiline : null,
           minLines: multiline ? 4 : 1,
@@ -10431,6 +10650,7 @@ class _NodeView extends ConsumerWidget {
                   ),
                   const SizedBox(height: 12),
                   TextField(
+                    contextMenuBuilder: _nodeInputContextMenu,
                     controller: argsController,
                     decoration: InputDecoration(
                       labelText: localeCode == 'de'
@@ -10973,7 +11193,7 @@ class _NodeView extends ConsumerWidget {
     required bool hasJoins,
     required String localeCode,
   }) {
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
     var selectAll = currentValue.trim() == '*';
     final selectedColumns = <String>{};
     final aliases = <String, String>{};
@@ -11064,6 +11284,7 @@ class _NodeView extends ConsumerWidget {
                           child: Column(
                             children: [
                               TextFormField(
+                                contextMenuBuilder: _nodeInputContextMenu,
                                 key: ValueKey<String>(
                                   'select-column-alias-$column',
                                 ),
@@ -11178,7 +11399,8 @@ class _NodeView extends ConsumerWidget {
     required String localeCode,
     String? header,
   }) async {
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
+    final exam = _ExamNodePolicy.maybeOf(context);
     final completer = Completer<String?>();
     final textController = TextEditingController();
     OverlayEntry? entry;
@@ -11190,6 +11412,7 @@ class _NodeView extends ConsumerWidget {
       final activeEntry = entry;
       entry = null;
       activeEntry?.remove();
+      exam?.onInlineOption(null);
       if (!completer.isCompleted) completer.complete(value);
       textController.dispose();
     }
@@ -11202,219 +11425,237 @@ class _NodeView extends ConsumerWidget {
     final workbenchColors = NodeQlWorkbenchColors.of(context);
     final surfaceStyle = NodeQlSurfaceStyle.of(context);
     final foreground = Theme.of(context).colorScheme.onSurface;
-    final openedRevision = ProviderScope.containerOf(
-      context,
-      listen: false,
-    ).read(workspaceProvider).revision;
+    final container = ProviderScope.containerOf(context, listen: false);
+    final openedRevision = container.read(workspaceProvider).revision;
+    final themes = exam == null
+        ? null
+        : InheritedTheme.capture(from: context, to: overlay.context);
     entry = OverlayEntry(
-      builder: (ctx) => Stack(
-        children: [
-          Consumer(
-            builder: (context, ref, _) {
-              final revision = ref.watch(
-                workspaceProvider.select((state) => state.revision),
-              );
-              if (revision != openedRevision ||
-                  ref
-                          .read(workspaceProvider.notifier)
-                          .findAnyNodeById(nodeId) ==
-                      null) {
-                WidgetsBinding.instance.addPostFrameCallback((_) => close());
-              }
-              return const SizedBox.shrink();
-            },
-          ),
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: () => close(),
+      builder: (ctx) {
+        final picker = Stack(
+          children: [
+            Consumer(
+              builder: (context, ref, _) {
+                final revision = ref.watch(
+                  workspaceProvider.select((state) => state.revision),
+                );
+                if (revision != openedRevision ||
+                    ref
+                            .read(workspaceProvider.notifier)
+                            .findAnyNodeById(nodeId) ==
+                        null) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) => close());
+                }
+                return const SizedBox.shrink();
+              },
             ),
-          ),
-          Positioned(
-            left: _clampOverlayLeft(
-              context,
-              anchor.dx - overlayWidth / 2,
-              overlayWidth,
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: () => close(),
+              ),
             ),
-            top: _clampOverlayTop(context, anchor.dy + 8, maxHeight),
-            child: Material(
-              color: Colors.transparent,
-              child: Container(
-                key: const ValueKey('inline-option-overlay'),
-                width: overlayWidth,
-                constraints: BoxConstraints(maxHeight: maxHeight),
-                decoration: surfaceStyle.surfaceDecoration(
-                  color: workbenchColors.panelElevated,
-                  borderColor: workbenchColors.border,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (header != null)
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 8,
-                              ),
-                              decoration: BoxDecoration(
-                                color: workbenchColors.panel,
-                                border: Border(
-                                  bottom: BorderSide(
-                                    color: workbenchColors.border,
+            Positioned(
+              left: _clampOverlayLeft(
+                context,
+                anchor.dx - overlayWidth / 2,
+                overlayWidth,
+              ),
+              top: _clampOverlayTop(context, anchor.dy + 8, maxHeight),
+              child: Material(
+                color: Colors.transparent,
+                child: Container(
+                  key: const ValueKey('inline-option-overlay'),
+                  width: overlayWidth,
+                  constraints: BoxConstraints(maxHeight: maxHeight),
+                  decoration: surfaceStyle.surfaceDecoration(
+                    color: workbenchColors.panelElevated,
+                    borderColor: workbenchColors.border,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (header != null)
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: workbenchColors.panel,
+                                  border: Border(
+                                    bottom: BorderSide(
+                                      color: workbenchColors.border,
+                                    ),
+                                  ),
+                                ),
+                                child: Text(
+                                  header,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: workbenchColors.muted,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
                                   ),
                                 ),
                               ),
-                              child: Text(
-                                header,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: workbenchColors.muted,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                          Flexible(
-                            child: options.isEmpty
-                                ? Padding(
-                                    padding: const EdgeInsets.all(10),
-                                    child: Align(
-                                      alignment: Alignment.centerLeft,
-                                      child: Text(
-                                        catalog.text('editor.noSchemaOptions'),
-                                        style: TextStyle(
-                                          color: workbenchColors.muted,
+                            Flexible(
+                              child: options.isEmpty
+                                  ? Padding(
+                                      padding: const EdgeInsets.all(10),
+                                      child: Align(
+                                        alignment: Alignment.centerLeft,
+                                        child: Text(
+                                          catalog.text(
+                                            'editor.noSchemaOptions',
+                                          ),
+                                          style: TextStyle(
+                                            color: workbenchColors.muted,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                  )
-                                : ListView.builder(
-                                    shrinkWrap: true,
-                                    itemCount: options.length,
-                                    itemBuilder: (_, i) => InkWell(
-                                      onTap: () => close(options[i]),
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 10,
-                                        ),
-                                        child: Align(
-                                          alignment: Alignment.centerLeft,
-                                          child: Row(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              // Column name (or any non‑remove option)
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    Text(
-                                                      _localizedOptionLabel(
-                                                        options[i],
-                                                        localeCode,
-                                                      ),
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: TextStyle(
-                                                        color: foreground,
-                                                        fontWeight:
-                                                            FontWeight.w700,
-                                                      ),
-                                                    ),
-                                                    if (_localizedOptionSubtitle(
+                                    )
+                                  : ListView.builder(
+                                      shrinkWrap: true,
+                                      itemCount: options.length,
+                                      itemBuilder: (_, i) => InkWell(
+                                        onTap: () => close(options[i]),
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 10,
+                                          ),
+                                          child: Align(
+                                            alignment: Alignment.centerLeft,
+                                            child: Row(
+                                              mainAxisAlignment:
+                                                  MainAxisAlignment
+                                                      .spaceBetween,
+                                              children: [
+                                                // Column name (or any non‑remove option)
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    children: [
+                                                      Text(
+                                                        _localizedOptionLabel(
                                                           options[i],
                                                           localeCode,
-                                                        )
-                                                        case final subtitle?)
-                                                      Padding(
-                                                        padding:
-                                                            const EdgeInsets.only(
-                                                              top: 2,
-                                                            ),
-                                                        child: Text(
-                                                          subtitle,
-                                                          maxLines: 2,
-                                                          overflow: TextOverflow
-                                                              .ellipsis,
-                                                          style: TextStyle(
-                                                            color:
-                                                                workbenchColors
-                                                                    .muted,
-                                                            fontSize: 12,
-                                                            height: 1.15,
-                                                          ),
+                                                        ),
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: TextStyle(
+                                                          color: foreground,
+                                                          fontWeight:
+                                                              FontWeight.w700,
                                                         ),
                                                       ),
-                                                  ],
+                                                      if (_localizedOptionSubtitle(
+                                                            options[i],
+                                                            localeCode,
+                                                          )
+                                                          case final subtitle?)
+                                                        Padding(
+                                                          padding:
+                                                              const EdgeInsets.only(
+                                                                top: 2,
+                                                              ),
+                                                          child: Text(
+                                                            subtitle,
+                                                            maxLines: 2,
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                            style: TextStyle(
+                                                              color:
+                                                                  workbenchColors
+                                                                      .muted,
+                                                              fontSize: 12,
+                                                              height: 1.15,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                    ],
+                                                  ),
                                                 ),
-                                              ),
-                                              // If this is a removal entry, show a small remove‑icon.
-                                              if (options[i].startsWith(
-                                                '__REMOVE__:',
-                                              ))
-                                                const Icon(
-                                                  Icons.remove_circle,
-                                                  size: 16,
-                                                  color: Colors.redAccent,
-                                                ),
-                                            ],
+                                                // If this is a removal entry, show a small remove‑icon.
+                                                if (options[i].startsWith(
+                                                  '__REMOVE__:',
+                                                ))
+                                                  const Icon(
+                                                    Icons.remove_circle,
+                                                    size: 16,
+                                                    color: Colors.redAccent,
+                                                  ),
+                                              ],
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
-                                  ),
-                          ),
-                        ],
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                    Divider(height: 1, color: workbenchColors.border),
-                    Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: textController,
-                              style: TextStyle(color: foreground),
-                              decoration: InputDecoration(
-                                isDense: true,
-                                hintText: catalog.text('editor.customValue'),
-                                hintStyle: TextStyle(
-                                  color: workbenchColors.muted,
+                      Divider(height: 1, color: workbenchColors.border),
+                      Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                contextMenuBuilder: _nodeInputContextMenu,
+                                enableIMEPersonalizedLearning: exam == null,
+                                controller: textController,
+                                style: TextStyle(color: foreground),
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  hintText: catalog.text('editor.customValue'),
+                                  hintStyle: TextStyle(
+                                    color: workbenchColors.muted,
+                                  ),
+                                  border: const OutlineInputBorder(),
                                 ),
-                                border: const OutlineInputBorder(),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 6),
-                          IconButton(
-                            onPressed: () => close(textController.text.trim()),
-                            icon: Icon(Icons.check, color: foreground),
-                          ),
-                        ],
+                            const SizedBox(width: 6),
+                            IconButton(
+                              onPressed: () =>
+                                  close(textController.text.trim()),
+                              icon: Icon(Icons.check, color: foreground),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
-      ),
+          ],
+        );
+        return themes == null
+            ? picker
+            : UncontrolledProviderScope(
+                container: container,
+                child: themes.wrap(picker),
+              );
+      },
     );
 
     overlay.insert(entry!);
+    exam?.onInlineOption(() => close());
     return completer.future;
   }
 
@@ -13693,6 +13934,18 @@ class _SqlCommandOutputWindowState extends State<_SqlCommandOutputWindow> {
   @override
   Widget build(BuildContext context) {
     final colors = NodeQlWorkbenchColors.of(context);
+    final exam = _ExamNodePolicy.maybeOf(context) != null;
+    final commandText = Text(
+      widget.sql.isEmpty
+          ? widget.catalog.text('runtime.sqlOutput')
+          : widget.sql,
+      textDirection: widget.sql.isEmpty ? null : TextDirection.ltr,
+      style: TextStyle(
+        fontFamily: 'monospace',
+        color: colors.sqlText,
+        height: 1.35,
+      ),
+    );
     return _FloatingRuntimeWindow(
       key: const ValueKey<String>('sqlite-command-output-window'),
       rect: widget.rect,
@@ -13709,7 +13962,7 @@ class _SqlCommandOutputWindowState extends State<_SqlCommandOutputWindow> {
       onLeftResizeUpdate: widget.onLeftResizeUpdate,
       onLeftResizeEnd: widget.onLeftResizeEnd,
       actions: [
-        if (widget.showCustomModeToggle)
+        if (!exam && widget.showCustomModeToggle)
           IconButton(
             key: const ValueKey<String>('toggle-custom-sql'),
             onPressed: widget.onToggleCustomMode,
@@ -13727,32 +13980,21 @@ class _SqlCommandOutputWindowState extends State<_SqlCommandOutputWindow> {
               size: 20,
             ),
           ),
-        IconButton(
-          key: const ValueKey<String>('copy-sql-command'),
-          onPressed: widget.sql.trim().isEmpty ? null : _copySql,
-          tooltip: widget.catalog.text('runtime.copySql'),
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints.tightFor(width: 38, height: 38),
-          icon: const Icon(Icons.copy_rounded, size: 19),
-        ),
+        if (!exam)
+          IconButton(
+            key: const ValueKey<String>('copy-sql-command'),
+            onPressed: widget.sql.trim().isEmpty ? null : _copySql,
+            tooltip: widget.catalog.text('runtime.copySql'),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 38, height: 38),
+            icon: const Icon(Icons.copy_rounded, size: 19),
+          ),
       ],
       child: ColoredBox(
         color: colors.panel,
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(14),
-          child: SelectionArea(
-            child: Text(
-              widget.sql.isEmpty
-                  ? widget.catalog.text('runtime.sqlOutput')
-                  : widget.sql,
-              textDirection: widget.sql.isEmpty ? null : TextDirection.ltr,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                color: colors.sqlText,
-                height: 1.35,
-              ),
-            ),
-          ),
+          child: exam ? commandText : SelectionArea(child: commandText),
         ),
       ),
     );
@@ -13891,41 +14133,42 @@ class _OutputPreviewFloatingWindowState
         constraints: const BoxConstraints.tightFor(width: 38, height: 38),
         icon: const Icon(Icons.fullscreen_rounded, size: 20),
       ),
-      SizedBox(
-        width: 38,
-        height: 38,
-        child: PopupMenuButton<String>(
-          key: const ValueKey<String>('preview-export-menu'),
-          enabled: _hasRows,
-          tooltip: _actionText('export'),
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 264, maxWidth: 360),
-          icon: const Icon(Icons.ios_share_rounded, size: 19),
-          onSelected: (value) {
-            switch (value) {
-              case 'csv':
-                _export(SqlResultExportFormat.csv);
-              case 'json':
-                _export(SqlResultExportFormat.json);
-              case 'tsv':
-                _export(SqlResultExportFormat.tsv);
-              case 'copy-tsv':
-                _copyAsTsv();
-            }
-          },
-          itemBuilder: (context) => <PopupMenuEntry<String>>[
-            for (final format in SqlResultExportFormat.values)
+      if (_ExamNodePolicy.maybeOf(context) == null)
+        SizedBox(
+          width: 38,
+          height: 38,
+          child: PopupMenuButton<String>(
+            key: const ValueKey<String>('preview-export-menu'),
+            enabled: _hasRows,
+            tooltip: _actionText('export'),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 264, maxWidth: 360),
+            icon: const Icon(Icons.ios_share_rounded, size: 19),
+            onSelected: (value) {
+              switch (value) {
+                case 'csv':
+                  _export(SqlResultExportFormat.csv);
+                case 'json':
+                  _export(SqlResultExportFormat.json);
+                case 'tsv':
+                  _export(SqlResultExportFormat.tsv);
+                case 'copy-tsv':
+                  _copyAsTsv();
+              }
+            },
+            itemBuilder: (context) => <PopupMenuEntry<String>>[
+              for (final format in SqlResultExportFormat.values)
+                PopupMenuItem<String>(
+                  value: format.name,
+                  child: Text('Export ${sqlResultExportLabel(format)}'),
+                ),
               PopupMenuItem<String>(
-                value: format.name,
-                child: Text('Export ${sqlResultExportLabel(format)}'),
+                value: 'copy-tsv',
+                child: Text(_actionText('copy')),
               ),
-            PopupMenuItem<String>(
-              value: 'copy-tsv',
-              child: Text(_actionText('copy')),
-            ),
-          ],
+            ],
+          ),
         ),
-      ),
     ],
     child: _SqlResultTable(
       runtime: widget.runtime,

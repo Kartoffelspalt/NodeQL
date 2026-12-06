@@ -5,10 +5,15 @@
 // 'flutter create' template.
 
 // The application's name. By default this is also the title of the Flutter window.
-PRODUCT_NAME = NodeQL
+PRODUCT_NAME = $(NODEQL_PRODUCT_NAME)
+NODEQL_PRODUCT_NAME = NodeQL
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = digital.codespiresolutions.nodeql
+PRODUCT_BUNDLE_IDENTIFIER = $(NODEQL_BUNDLE_ID)
+NODEQL_BUNDLE_ID = digital.codespiresolutions.nodeql
 
 // The copyright displayed in application information
 PRODUCT_COPYRIGHT = Copyright © 2026 NodeQL contributors. MIT License.
+
+// XCODE_XCCONFIG_FILE can select the network-disabled entitlement set for exams.
+NODEQL_RELEASE_ENTITLEMENTS = Runner/Release.entitlements
