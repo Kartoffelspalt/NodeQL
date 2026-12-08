@@ -461,7 +461,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   String? _activeProjectPath;
   String? _activeProjectBookmark;
   String _activeProjectId = 'default';
-  String _activeProjectName = 'Untitled';
+  String? _activeProjectName;
   bool _autosaveEnabledForProject = true;
   List<Map<String, dynamic>> _recentProjects = <Map<String, dynamic>>[];
   Timer? _autosaveDebounce;
@@ -693,13 +693,18 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         : null;
     final catalog = exam?.catalog ?? translationState!.catalog;
     final locale = translationState?.locale ?? Locale(catalog.locale);
+    final projectName =
+        exam?.title ?? _activeProjectName ?? catalog.text('project.untitled');
     final onboarding = _useDefaultOnboarding && _activeOnboarding != null
         ? _availableOnboarding(defaultNodeQlOnboarding(catalog))
         : _activeOnboarding;
     if (exam == null &&
         !kIsWeb &&
         (_workshopMode || ref.watch(workshopAdminPanelProvider) != null)) {
-      return _WorkshopProviderScope(onExit: _exitWorkshop);
+      return _WorkshopProviderScope(
+        onExit: _exitWorkshop,
+        projectName: _workshopMode ? projectName : null,
+      );
     }
     // Keep this shell reactive to workspace edits; autosave itself is driven
     // by the listeners registered in initState rather than by build().
@@ -821,7 +826,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                   children: [
                     _TopBar(
                       catalog: catalog,
-                      examTitle: exam?.title,
+                      projectName: projectName,
                       languageChoices:
                           translationState?.languageChoices ?? const [],
                       localeCode: locale.toLanguageTag(),
@@ -1355,7 +1360,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         await _loadWebDemoProject();
       }
     } finally {
-      if (mounted) setState(() => _autosaveReady = true);
+      if (mounted) {
+        setState(() => _autosaveReady = true);
+        await _syncRecentProjectsToNativeMenu();
+      }
     }
   }
 
@@ -1455,12 +1463,11 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
 
   Future<bool> _restoreAutosave() async {
     await _loadProjectRegistry();
-    await _syncRecentProjectsToNativeMenu();
     final active = _recentProjects
         .where((p) => p['id'] == _activeProjectId)
         .toList(growable: false);
     if (active.isNotEmpty) {
-      _activeProjectName = '${active.first['name'] ?? 'Untitled'}';
+      _activeProjectName = active.first['name']?.toString();
       _activeProjectBookmark = active.first['securityBookmark'] as String?;
       _activeProjectPath = await _restoreProjectPath(active.first);
       final activeProjectPath = _activeProjectPath;
@@ -1504,7 +1511,6 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final source = await _readBoundedProjectSource(sourceFile);
     if (source == null || source.trim().isEmpty) return false;
     await _loadProjectPayload(source);
-    await _syncRecentProjectsToNativeMenu();
     return true;
   }
 
@@ -1716,13 +1722,15 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final source = await _readProjectForOpening(context, path);
     if (source == null) return;
     final bookmark = await _createProjectBookmark(path);
-    final existing = _recentProjects.where((p) => p['path'] == path).toList();
+    final existing = _recentProjects
+        .where((p) => p['path'] == path)
+        .firstOrNull;
     await _activateLoadedProject(
       source: source,
-      projectId: existing.isEmpty
-          ? 'project_${DateTime.now().millisecondsSinceEpoch}'
-          : '${existing.first['id']}',
-      name: _projectNameFromPath(path),
+      projectId:
+          existing?['id']?.toString() ??
+          'project_${DateTime.now().millisecondsSinceEpoch}',
+      name: existing?['name']?.toString() ?? _projectNameFromPath(path),
       path: path,
       bookmark: bookmark,
     );
@@ -2490,7 +2498,12 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final idx = _recentProjects.indexWhere((p) => p['id'] == _activeProjectId);
     final item = <String, dynamic>{
       'id': _activeProjectId,
-      'name': _activeProjectName,
+      'name':
+          _activeProjectName ??
+          ref
+              .read(translationControllerProvider)
+              .catalog
+              .text('project.untitled'),
       'path': _activeProjectPath,
       if (_activeProjectBookmark != null)
         'securityBookmark': _activeProjectBookmark,
@@ -2599,7 +2612,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     await _activateLoadedProject(
       source: source,
       projectId: projectId,
-      name: '${target.first['name']}',
+      name: target.first['name']?.toString() ?? _projectNameFromPath(path),
       path: path,
       bookmark: target.first['securityBookmark'] as String?,
     );
@@ -3203,9 +3216,10 @@ class _SettingsGroup extends StatelessWidget {
 }
 
 class _WorkshopProviderScope extends StatelessWidget {
-  const _WorkshopProviderScope({required this.onExit});
+  const _WorkshopProviderScope({required this.onExit, this.projectName});
 
   final VoidCallback onExit;
+  final String? projectName;
 
   @override
   Widget build(BuildContext context) => ProviderScope(
@@ -3232,14 +3246,15 @@ class _WorkshopProviderScope extends StatelessWidget {
       }),
       sqlModeProvider.overrideWith((ref) => SqlModeController.session()),
     ],
-    child: _WorkshopWorkspaceView(onExit: onExit),
+    child: _WorkshopWorkspaceView(onExit: onExit, projectName: projectName),
   );
 }
 
 class _WorkshopWorkspaceView extends ConsumerStatefulWidget {
-  const _WorkshopWorkspaceView({required this.onExit});
+  const _WorkshopWorkspaceView({required this.onExit, this.projectName});
 
   final VoidCallback onExit;
+  final String? projectName;
 
   @override
   ConsumerState<_WorkshopWorkspaceView> createState() =>
@@ -3365,6 +3380,7 @@ class _WorkshopWorkspaceViewState
           children: [
             _WorkshopModeTopBar(
               catalog: catalog,
+              projectName: widget.projectName,
               authoring: authoring,
               showClose: adminPanelBuilder == null,
               languageChoices: translationState.languageChoices,
@@ -4822,6 +4838,7 @@ class _GuidedLearningCard extends StatelessWidget {
 class _WorkshopModeTopBar extends StatelessWidget {
   const _WorkshopModeTopBar({
     required this.catalog,
+    this.projectName,
     this.authoring = false,
     this.showClose = true,
     required this.languageChoices,
@@ -4841,6 +4858,7 @@ class _WorkshopModeTopBar extends StatelessWidget {
   });
 
   final TranslationCatalog catalog;
+  final String? projectName;
   final bool authoring;
   final bool showClose;
   final List<SupportedLanguage> languageChoices;
@@ -4861,6 +4879,95 @@ class _WorkshopModeTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = NodeQlWorkbenchColors.of(context);
+    final actions = <Widget>[
+      SegmentedButton<SqlAbstractionMode>(
+        key: const ValueKey('workshop-sql-mode'),
+        style: NodeQlDesign.modeSegmentedButtonStyle(context),
+        segments: [
+          ButtonSegment(
+            value: SqlAbstractionMode.simple,
+            label: Text(catalog.text('toolbar.simple')),
+          ),
+          ButtonSegment(
+            value: SqlAbstractionMode.advanced,
+            label: Text(catalog.text('toolbar.advanced')),
+          ),
+        ],
+        selected: <SqlAbstractionMode>{mode},
+        onSelectionChanged: (selection) => onModeChanged(selection.first),
+      ),
+      const SizedBox(width: 10),
+      DropdownButton<String>(
+        key: const ValueKey<String>('workshop-language-selector'),
+        value: localeCode,
+        dropdownColor: colors.panelElevated,
+        iconEnabledColor: colors.topBarForeground,
+        underline: const SizedBox.shrink(),
+        style: Theme.of(
+          context,
+        ).textTheme.bodyMedium?.copyWith(color: colors.topBarForeground),
+        items: languageChoices
+            .map(
+              (language) => DropdownMenuItem<String>(
+                value: language.code,
+                child: Text(
+                  language.nativeName,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: colors.topBarForeground,
+                  ),
+                ),
+              ),
+            )
+            .toList(),
+        onChanged: (value) {
+          if (value != null) onLocale(value);
+        },
+      ),
+      const SizedBox(width: 10),
+      if (!authoring)
+        FilledButton.icon(
+          key: const ValueKey('workshop-run-sqlite'),
+          onPressed: running ? null : onRun,
+          style: guideRun
+              ? FilledButton.styleFrom(
+                  side: const BorderSide(color: _workshopFocusColor, width: 2),
+                )
+              : null,
+          icon: running
+              ? const SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.play_arrow_rounded),
+          label: Text(catalog.text('toolbar.runSql')),
+        ),
+      IconButton(
+        key: const ValueKey('workshop-column-link-tool'),
+        onPressed: onToggleColumnLink,
+        tooltip: catalog.text('toolbar.connectColumns'),
+        isSelected: columnLinkMode,
+        selectedIcon: const Icon(Icons.link_rounded),
+        icon: const Icon(Icons.format_paint_outlined),
+        style: guideColumnLink
+            ? IconButton.styleFrom(
+                side: const BorderSide(color: _workshopFocusColor, width: 2),
+              )
+            : null,
+      ),
+      const SizedBox(width: 10),
+      if (!authoring)
+        FilledButton.icon(
+          key: const ValueKey('workshop-choose-path'),
+          onPressed: onLessons,
+          icon: const Icon(Icons.route_outlined),
+          label: Text(catalog.text('tutorial.window.paths')),
+        ),
+      const SizedBox(width: 6),
+      if (!authoring && adminAction != null) ...[
+        adminAction!,
+        const SizedBox(width: 6),
+      ],
+    ];
     return Container(
       height: 68,
       padding: const EdgeInsets.symmetric(horizontal: 18),
@@ -4894,6 +5001,7 @@ class _WorkshopModeTopBar extends StatelessWidget {
                     fontWeight: FontWeight.w800,
                   ),
                 ),
+                if (projectName case final name?) _ProjectNameLabel(name),
                 Text(
                   catalog.text(
                     authoring
@@ -4907,99 +5015,16 @@ class _WorkshopModeTopBar extends StatelessWidget {
               ],
             ),
           ),
-          SegmentedButton<SqlAbstractionMode>(
-            key: const ValueKey('workshop-sql-mode'),
-            style: NodeQlDesign.modeSegmentedButtonStyle(context),
-            segments: [
-              ButtonSegment(
-                value: SqlAbstractionMode.simple,
-                label: Text(catalog.text('toolbar.simple')),
+          Expanded(
+            flex: 3,
+            child: Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(mainAxisSize: MainAxisSize.min, children: actions),
               ),
-              ButtonSegment(
-                value: SqlAbstractionMode.advanced,
-                label: Text(catalog.text('toolbar.advanced')),
-              ),
-            ],
-            selected: <SqlAbstractionMode>{mode},
-            onSelectionChanged: (selection) => onModeChanged(selection.first),
-          ),
-          const SizedBox(width: 10),
-          DropdownButton<String>(
-            key: const ValueKey<String>('workshop-language-selector'),
-            value: localeCode,
-            dropdownColor: colors.panelElevated,
-            iconEnabledColor: colors.topBarForeground,
-            underline: const SizedBox.shrink(),
-            style: Theme.of(
-              context,
-            ).textTheme.bodyMedium?.copyWith(color: colors.topBarForeground),
-            items: languageChoices
-                .map(
-                  (language) => DropdownMenuItem<String>(
-                    value: language.code,
-                    child: Text(
-                      language.nativeName,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: colors.topBarForeground,
-                      ),
-                    ),
-                  ),
-                )
-                .toList(),
-            onChanged: (value) {
-              if (value != null) onLocale(value);
-            },
-          ),
-          const SizedBox(width: 10),
-          if (!authoring)
-            FilledButton.icon(
-              key: const ValueKey('workshop-run-sqlite'),
-              onPressed: running ? null : onRun,
-              style: guideRun
-                  ? FilledButton.styleFrom(
-                      side: const BorderSide(
-                        color: _workshopFocusColor,
-                        width: 2,
-                      ),
-                    )
-                  : null,
-              icon: running
-                  ? const SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.play_arrow_rounded),
-              label: Text(catalog.text('toolbar.runSql')),
             ),
-          IconButton(
-            key: const ValueKey('workshop-column-link-tool'),
-            onPressed: onToggleColumnLink,
-            tooltip: catalog.text('toolbar.connectColumns'),
-            isSelected: columnLinkMode,
-            selectedIcon: const Icon(Icons.link_rounded),
-            icon: const Icon(Icons.format_paint_outlined),
-            style: guideColumnLink
-                ? IconButton.styleFrom(
-                    side: const BorderSide(
-                      color: _workshopFocusColor,
-                      width: 2,
-                    ),
-                  )
-                : null,
           ),
-          const SizedBox(width: 10),
-          if (!authoring)
-            FilledButton.icon(
-              key: const ValueKey('workshop-choose-path'),
-              onPressed: onLessons,
-              icon: const Icon(Icons.route_outlined),
-              label: Text(catalog.text('tutorial.window.paths')),
-            ),
-          const SizedBox(width: 6),
-          if (!authoring && adminAction != null) ...[
-            adminAction!,
-            const SizedBox(width: 6),
-          ],
           if (showClose)
             IconButton(
               key: const ValueKey('workshop-mode-exit'),
@@ -5139,8 +5164,8 @@ class _WorkshopGuideStep extends StatelessWidget {
   }
 }
 
-class _ExamTitleLabel extends StatelessWidget {
-  const _ExamTitleLabel(this.name);
+class _ProjectNameLabel extends StatelessWidget {
+  const _ProjectNameLabel(this.name);
 
   final String name;
 
@@ -5163,7 +5188,7 @@ class _ExamTitleLabel extends StatelessWidget {
 class _TopBar extends StatelessWidget {
   const _TopBar({
     required this.catalog,
-    this.examTitle,
+    required this.projectName,
     required this.languageChoices,
     required this.localeCode,
     required this.onLocale,
@@ -5189,7 +5214,7 @@ class _TopBar extends StatelessWidget {
   });
 
   final TranslationCatalog catalog;
-  final String? examTitle;
+  final String projectName;
   final List<SupportedLanguage> languageChoices;
   final String localeCode;
   final ValueChanged<String> onLocale;
@@ -5233,57 +5258,38 @@ class _TopBar extends StatelessWidget {
       ),
       child: Row(
         children: [
-          if (exam) ...[
-            ClipRRect(
-              borderRadius: BorderRadius.circular(surfaceStyle.radiusSmall),
-              child: const _NodeQlAppIcon(size: 36),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(surfaceStyle.radiusSmall),
+            child: const _NodeQlAppIcon(size: 36),
+          ),
+          const SizedBox(width: NodeQlDesign.space2),
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: math.min(240, MediaQuery.sizeOf(context).width * .20),
             ),
-            const SizedBox(width: NodeQlDesign.space2),
-            ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: math.min(240, MediaQuery.sizeOf(context).width * .20),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    catalog.text('app.name'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      color: workbenchColors.topBarForeground,
-                      fontWeight: FontWeight.w800,
-                    ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  catalog.text('app.name'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                    color: workbenchColors.topBarForeground,
+                    fontWeight: FontWeight.w800,
                   ),
-                  _ExamTitleLabel(examTitle ?? catalog.text('exam.title')),
-                ],
-              ),
+                ),
+                _ProjectNameLabel(projectName),
+              ],
             ),
-            const SizedBox(width: NodeQlDesign.space4),
-          ],
+          ),
+          const SizedBox(width: NodeQlDesign.space4),
           Expanded(
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: [
-                  if (!exam) ...[
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(
-                        surfaceStyle.radiusSmall,
-                      ),
-                      child: const _NodeQlAppIcon(size: 36),
-                    ),
-                    const SizedBox(width: NodeQlDesign.space2),
-                    Text(
-                      catalog.text('app.name'),
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        color: workbenchColors.topBarForeground,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(width: NodeQlDesign.space4),
-                  ],
                   KeyedSubtree(
                     key: databaseToolsKey,
                     child: Row(
@@ -9485,10 +9491,8 @@ class _NodeView extends ConsumerWidget {
               ? Container(
                   width: slot.rect.width,
                   height: slot.rect.height,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
+                  alignment: Alignment.centerLeft,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
                   decoration: BoxDecoration(
                     color: highlighted
                         ? const Color(0xFF38BDF8)
@@ -9514,6 +9518,7 @@ class _NodeView extends ConsumerWidget {
                       color: Colors.white,
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
+                      height: 1,
                     ),
                   ),
                 )

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:nodeql/engine/block/block_node.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_compiler.dart';
 
@@ -5,6 +7,7 @@ enum SqlNodeErrorKind {
   missingTable,
   missingColumn,
   ambiguousColumn,
+  columnPosition,
   missingSchemaObject,
   schemaObjectAlreadyExists,
   syntax,
@@ -45,8 +48,28 @@ class SqlBackwardsCompiler {
   }) {
     final error = sqliteError.trim();
     if (error.isEmpty || compilation.sourceMap.isEmpty) return null;
-    final lower = error.toLowerCase();
+    // Read SQLite's message separately from the query text and driver explanation.
+    final message = error
+        .split('\n  Causing statement')
+        .first
+        .replaceFirst(RegExp(r', [^,\r\n]+ \(code \d+\)$'), '');
+    final lower = message.toLowerCase();
     if (_isConnectionError(lower)) return null;
+
+    final clauseMatch = RegExp(
+      r'\b(order by|group by) term out of range\b',
+    ).firstMatch(lower);
+    if (clauseMatch != null) {
+      final type = clauseMatch.group(1) == 'order by'
+          ? BlockType.sqlOrderBy
+          : BlockType.sqlGroupBy;
+      // SQLite provides no token offset for these errors. Only place a badge
+      // when the message identifies a single clause in the compiled program.
+      final span = compilation.sourceMap
+          .where((span) => span.nodeType == type)
+          .singleOrNull;
+      return _fromSpan(span, SqlNodeErrorKind.columnPosition, error);
+    }
 
     final nodes = _flatten(compilation.program.roots);
     final nodeById = <String, BlockNode>{
@@ -56,7 +79,7 @@ class SqlBackwardsCompiler {
     final tableMatch = RegExp(
       r'no such table:\s*([^\s,)]+)',
       caseSensitive: false,
-    ).firstMatch(error);
+    ).firstMatch(message);
     if (tableMatch != null) {
       return _forIdentifier(
         compilation: compilation,
@@ -70,18 +93,23 @@ class SqlBackwardsCompiler {
     }
 
     final columnMatch = RegExp(
-      r'(?:no such column|ambiguous column name):\s*([^\s,)]+)',
+      r'(?:no such column|ambiguous column name):[ \t]*([^\r\n]+)$',
       caseSensitive: false,
-    ).firstMatch(error);
+    ).firstMatch(message);
     if (columnMatch != null) {
+      final kind = lower.contains('ambiguous column')
+          ? SqlNodeErrorKind.ambiguousColumn
+          : SqlNodeErrorKind.missingColumn;
+      if (kind == SqlNodeErrorKind.ambiguousColumn) {
+        final span = _spanForReportedPosition(compilation, error);
+        if (span != null) return _fromSpan(span, kind, error);
+      }
       return _forIdentifier(
         compilation: compilation,
         error: error,
         nodeById: nodeById,
         identifier: columnMatch.group(1)!,
-        kind: lower.contains('ambiguous column')
-            ? SqlNodeErrorKind.ambiguousColumn
-            : SqlNodeErrorKind.missingColumn,
+        kind: kind,
         preferredTypes: _columnNodeTypes,
         preferredInputKeys: const <String>[
           'column',
@@ -98,7 +126,7 @@ class SqlBackwardsCompiler {
     final missingObjectMatch = RegExp(
       r'no such (index|view|trigger):\s*([^\s,)]+)',
       caseSensitive: false,
-    ).firstMatch(error);
+    ).firstMatch(message);
     if (missingObjectMatch != null) {
       return _forIdentifier(
         compilation: compilation,
@@ -114,7 +142,7 @@ class SqlBackwardsCompiler {
     final existingObjectMatch = RegExp(
       r'(?:table|index|view|trigger)\s+([^\s,)]+)\s+already exists',
       caseSensitive: false,
-    ).firstMatch(error);
+    ).firstMatch(message);
     if (existingObjectMatch != null) {
       return _forIdentifier(
         compilation: compilation,
@@ -130,13 +158,11 @@ class SqlBackwardsCompiler {
     final nearMatch = RegExp(
       r'''near\s+["'`]([^"'`]+)["'`]''',
       caseSensitive: false,
-    ).firstMatch(error);
+    ).firstMatch(message);
     if (nearMatch != null) {
-      final span = _spanForToken(
-        compilation,
-        nearMatch.group(1)!,
-        nodeById: nodeById,
-      );
+      final span =
+          _spanForReportedPosition(compilation, error) ??
+          _spanForToken(compilation, nearMatch.group(1)!, nodeById: nodeById);
       if (span != null) {
         return SqlNodeErrorProjection(
           nodeId: span.nodeId,
@@ -151,7 +177,7 @@ class SqlBackwardsCompiler {
       final failedIdentifier = RegExp(
         r'constraint failed:\s*([^\s,)]+)',
         caseSensitive: false,
-      ).firstMatch(error)?.group(1);
+      ).firstMatch(message)?.group(1);
       final span = _bestDmlSpan(
         compilation,
         nodeById: nodeById,
@@ -216,6 +242,35 @@ class SqlBackwardsCompiler {
       SqlNodeErrorKind.unknown,
       error,
     );
+  }
+
+  SqlNodeSourceSpan? _spanForReportedPosition(
+    SqlCompileResult compilation,
+    String sqliteError,
+  ) {
+    final position = RegExp(
+      r'\n  Causing statement \(at position (\d+)\): ',
+    ).firstMatch(sqliteError);
+    final sql = compilation.sql;
+    if (position == null || !sqliteError.startsWith(sql, position.end)) {
+      return null;
+    }
+    // SQLite counts bytes from the failing statement, even when the driver
+    // prints the entire script. Use the offset when the script is unambiguously
+    // one statement.
+    final separator = sql.indexOf(';');
+    if (separator != -1 && separator != sql.length - 1) return null;
+    final bytes = utf8.encode(sql);
+    final byteOffset = int.tryParse(position.group(1)!);
+    if (byteOffset == null ||
+        byteOffset >= bytes.length ||
+        (bytes[byteOffset] & 0xc0) == 0x80) {
+      return null;
+    }
+    final offset = utf8.decode(bytes.sublist(0, byteOffset)).length;
+    return compilation.sourceMap
+        .where((span) => span.contains(offset))
+        .singleOrNull;
   }
 
   SqlNodeErrorProjection? _forIdentifier({

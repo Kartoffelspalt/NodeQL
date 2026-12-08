@@ -211,6 +211,14 @@ static void my_application_activate(GApplication* application) {
   gtk_window_maximize(window);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
+  g_autofree gchar* icon_path = g_build_filename(
+      fl_dart_project_get_assets_path(project), "assets", "appicon",
+      "iconv4dark.png", nullptr);
+  // Keep the icon small enough for the X11 window property.
+  g_autoptr(GdkPixbuf) icon = gdk_pixbuf_new_from_file_at_scale(
+      icon_path, 128, 128, TRUE, nullptr);
+  gtk_window_set_icon(window, icon);
+
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
 

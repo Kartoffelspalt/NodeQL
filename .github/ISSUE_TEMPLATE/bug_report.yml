@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: NodeQL version
-      placeholder: 0.1.33
+      placeholder: 0.5.6+528 or a development commit SHA
     validations:
       required: true
   - type: dropdown
@@ -22,13 +22,22 @@ body:
         - macOS
         - Windows
         - Development build
+        - Web Preview
     validations:
       required: true
+  - type: dropdown
+    id: workbench_mode
+    attributes:
+      label: Workbench mode
+      description: Choose the mode if the bug involves the visual query builder.
+      options:
+        - Simple Mode
+        - Advanced Mode
   - type: textarea
     id: steps
     attributes:
       label: Reproduction steps
-      description: Include the smallest project or plugin needed to reproduce the problem.
+      description: List the steps from opening NodeQL to seeing the problem.
     validations:
       required: true
   - type: textarea
@@ -43,3 +52,8 @@ body:
       label: Actual behavior
     validations:
       required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: SQL or minimal example
+      description: If helpful, paste the generated SQL or attach a small anonymized NodeQL project, SQLite database, or plugin. Remove credentials and personal data before posting.
