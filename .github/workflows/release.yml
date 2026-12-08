@@ -307,9 +307,12 @@ jobs:
         run: |
           PUBSPEC_VERSION="$(sed -n 's/^version: *//p' pubspec.yaml)"
           RELEASE_VERSION="${PUBSPEC_VERSION%%+*}"
+          DESKTOP_ID=digital.codespiresolutions.nodeql
+          ICON_PATH=/usr/lib/nodeql/data/flutter_assets/assets/appicon/iconv4dark.png
           tar -C build/linux/x64/release/bundle -czf "nodeql-linux-x64-${RELEASE_VERSION}.tar.gz" .
           mkdir -p package/DEBIAN package/usr/lib/nodeql package/usr/bin package/usr/share/applications
           cp -R build/linux/x64/release/bundle/. package/usr/lib/nodeql/
+          test -s "package${ICON_PATH}"
           ln -s /usr/lib/nodeql/nodeql package/usr/bin/nodeql
           cat > package/DEBIAN/control <<EOF
           Package: nodeql
@@ -322,11 +325,13 @@ jobs:
           Homepage: https://github.com/${{ github.repository }}
           Description: Local-first visual SQL learning and development
           EOF
-          cat > package/usr/share/applications/nodeql.desktop <<EOF
+          cat > "package/usr/share/applications/${DESKTOP_ID}.desktop" <<EOF
           [Desktop Entry]
           Name=NodeQL
           Comment=Visual SQL learning and development
           Exec=/usr/bin/nodeql
+          Icon=${ICON_PATH}
+          StartupWMClass=${DESKTOP_ID}
           Terminal=false
           Type=Application
           Categories=Development;Education;

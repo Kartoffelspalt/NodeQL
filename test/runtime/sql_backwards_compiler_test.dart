@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nodeql/engine/block/block_node.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_backwards_compiler.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_compiler.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 void main() {
   group('SQL source map', () {
@@ -44,6 +45,106 @@ void main() {
 
   group('SqlBackwardsCompiler', () {
     const backwards = SqlBackwardsCompiler();
+
+    test('projects invalid sort positions onto ORDER BY before a limit', () {
+      final compilation = _compileWithClause(
+        BlockType.sqlOrderBy,
+        columns: 'name',
+        column: '2',
+      );
+
+      expect(
+        compilation.sql,
+        'SELECT name FROM kunden ORDER BY 2 ASC LIMIT 5;',
+      );
+      final projection = backwards.project(
+        compilation: compilation,
+        sqliteError: _sqliteErrorFor(compilation.sql),
+      );
+
+      expect(projection?.nodeId, 'clause');
+      expect(projection?.sourceSpan?.textIn(compilation.sql), 'ORDER BY 2 ASC');
+    });
+
+    test(
+      'projects invalid grouping positions onto GROUP BY before a limit',
+      () {
+        final compilation = _compileWithClause(
+          BlockType.sqlGroupBy,
+          columns: 'name',
+          column: '2',
+        );
+        final projection = backwards.project(
+          compilation: compilation,
+          sqliteError: _sqliteErrorFor(compilation.sql),
+        );
+
+        expect(projection?.nodeId, 'clause');
+        expect(projection?.sourceSpan?.textIn(compilation.sql), 'GROUP BY 2');
+      },
+    );
+
+    test('uses the entire missing sort column name including spaces', () {
+      final compilation = _compileWithClause(
+        BlockType.sqlOrderBy,
+        columns: "'ä' AS does",
+        column: '[does not exist]',
+      );
+      final projection = backwards.project(
+        compilation: compilation,
+        sqliteError: _sqliteErrorFor(compilation.sql),
+      );
+
+      expect(projection?.nodeId, 'clause');
+      expect(projection?.kind, SqlNodeErrorKind.missingColumn);
+    });
+
+    test('locates an ambiguous sort column after qualified references', () {
+      final select = OperatorBlock(
+        id: 'select',
+        position: Offset.zero,
+        operatorType: BlockType.sqlSelect,
+        inputs: {'table': 'kunden', 'columns': "'ä', kunden.id"},
+      );
+      final join = MotionBlock(
+        id: 'join',
+        position: Offset.zero,
+        motionType: BlockType.sqlInnerJoin,
+        inputs: {'table': 'orders', 'on': 'kunden.id = orders.id'},
+      );
+      final sort = MotionBlock(
+        id: 'sort',
+        position: Offset.zero,
+        motionType: BlockType.sqlOrderBy,
+        inputs: {'column': 'id'},
+      );
+      select.next = join;
+      join.next = sort;
+      final compilation = _compileSingle(select);
+
+      final projection = backwards.project(
+        compilation: compilation,
+        sqliteError: _sqliteErrorFor(compilation.sql),
+      );
+
+      expect(projection?.nodeId, 'sort');
+      expect(projection?.kind, SqlNodeErrorKind.ambiguousColumn);
+    });
+
+    test('locates invalid sort syntax when SELECT uses the same token', () {
+      final compilation = _compileWithClause(
+        BlockType.sqlOrderBy,
+        columns: 'name AS "DESC"',
+        column: 'name DESC DESC',
+      );
+      final projection = backwards.project(
+        compilation: compilation,
+        sqliteError: _sqliteErrorFor(compilation.sql),
+      );
+
+      expect(projection?.nodeId, 'clause');
+      expect(projection?.kind, SqlNodeErrorKind.syntax);
+    });
 
     test('projects a missing table onto its source node', () {
       final compilation = _compileSingle(
@@ -213,4 +314,39 @@ SqlCompileResult _compileSingle(BlockNode node) {
   final root = EventBlock(id: 'run-${node.id}', position: Offset.zero)
     ..next = node;
   return const SqlCompiler().compileWorkspace(<BlockNode>[root]);
+}
+
+SqlCompileResult _compileWithClause(
+  BlockType type, {
+  required String columns,
+  required String column,
+}) {
+  return _compileSingle(
+    OperatorBlock(
+        id: 'select',
+        position: Offset.zero,
+        operatorType: BlockType.sqlSelect,
+        inputs: {'table': 'kunden', 'columns': columns, 'limit': '5'},
+      )
+      ..next = MotionBlock(
+        id: 'clause',
+        position: Offset.zero,
+        motionType: type,
+        inputs: {'column': column},
+      ),
+  );
+}
+
+String _sqliteErrorFor(String sql) {
+  final database = sqlite3.openInMemory();
+  try {
+    database.execute('CREATE TABLE kunden (id, name);');
+    database.execute('CREATE TABLE orders (id);');
+    database.select(sql);
+    fail('Expected SQLite to reject $sql');
+  } on SqliteException catch (error) {
+    return error.toString();
+  } finally {
+    database.close();
+  }
 }

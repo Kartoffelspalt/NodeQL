@@ -22,22 +22,19 @@ String encodeSqlResultRows(
   List<Map<String, String>> rows,
   SqlResultExportFormat format,
 ) {
-  final columns = <String>[];
-  for (final row in rows) {
-    for (final column in row.keys) {
-      if (!columns.contains(column)) columns.add(column);
-    }
-  }
   if (format == SqlResultExportFormat.json) {
     return const JsonEncoder.withIndent('  ').convert(rows);
   }
 
-  final separator = format == SqlResultExportFormat.csv ? ',' : '\t';
+  final columns = <String>{for (final row in rows) ...row.keys};
+  final tsv = format == SqlResultExportFormat.tsv;
+  final separator = tsv ? '\t' : ',';
+  final specialCharacters = tsv ? RegExp(r'[\r\n]+') : RegExp(r'[,"\r\n]');
   String cell(String value) {
-    if (format == SqlResultExportFormat.tsv) {
-      return value.replaceAll('\t', ' ').replaceAll(RegExp(r'[\r\n]+'), ' ');
+    if (tsv) {
+      return value.replaceAll('\t', ' ').replaceAll(specialCharacters, ' ');
     }
-    if (!value.contains(RegExp(r'[,"\r\n]'))) return value;
+    if (!value.contains(specialCharacters)) return value;
     return '"${value.replaceAll('"', '""')}"';
   }
 

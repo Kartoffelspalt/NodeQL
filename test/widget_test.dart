@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
@@ -87,6 +88,88 @@ void main() {
       }
     });
     expect(opened.isCompleted, isTrue);
+  });
+
+  testWidgets('Simple mode shows an invalid sort on the Sort node', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1600, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.createTempSync('nodeql-sort-error-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final databasePath = '${directory.path}/sort.sqlite';
+    final database = sqlite3.open(databasePath);
+    database.execute('CREATE TABLE customers (name TEXT);');
+    database.close();
+    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      pathProvider,
+      (_) async => directory.path,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(pathProvider, null));
+    final container = ProviderContainer(
+      overrides: [
+        translationControllerProvider.overrideWith(
+          (_) => _ReadyTranslationController(),
+        ),
+        pluginPaletteProvider.overrideWith(
+          (_) => _ReadyPluginPaletteController(),
+        ),
+        onboardingLaunchProvider.overrideWith(
+          (_) => _SeenOnboardingLaunchController(),
+        ),
+        sqlModeProvider.overrideWith((_) => SqlModeController.session()),
+      ],
+    );
+    addTearDown(container.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(container: container, child: const NodeQlApp()),
+    );
+    await tester.pumpAndSettle();
+
+    final root = EventBlock(id: 'run-sort', position: const Offset(80, 60))
+      ..next =
+          (OperatorBlock(
+              id: 'select-customers',
+              position: const Offset(80, 110),
+              operatorType: BlockType.sqlSelect,
+              inputs: {'table': 'customers', 'columns': 'name', 'limit': '5'},
+            )
+            ..next = MotionBlock(
+              id: 'invalid-sort',
+              position: const Offset(80, 190),
+              motionType: BlockType.sqlOrderBy,
+              inputs: {'column': '2'},
+            ));
+    final tabs = container.read(workspaceTabsProvider.notifier);
+    tabs.addImportedWorkspace([root], name: 'Customer sort');
+    tabs.setExecutionMode(WorkspaceExecutionMode.activeTab);
+    final query = const SqlCompiler().compileWorkspace(tabs.executionRoots());
+    final runtime = container.read(sqlRuntimeProvider.notifier);
+
+    Finder badgeFor(String id) => find.descendant(
+      of: find.byKey(ValueKey(id)),
+      matching: find.byIcon(Icons.error_outline_rounded),
+    );
+
+    await tester.runAsync(() async {
+      await runtime.attachDatabasePath(databasePath);
+      final result = await runtime.executeReadOnlyPreview(query.sql);
+      expect(result.message, contains('ORDER BY term out of range'));
+    });
+    await tester.pump();
+    expect(badgeFor('invalid-sort'), findsOneWidget);
+    expect(badgeFor('select-customers'), findsNothing);
+
+    await tester.runAsync(() => runtime.executeProgram(query.program));
+    await tester.pump();
+    expect(
+      container.read(sqlRuntimeProvider).lastMessage,
+      startsWith('Rolled back:'),
+    );
+    expect(badgeFor('invalid-sort'), findsOneWidget);
+    expect(badgeFor('select-customers'), findsNothing);
   });
 
   testWidgets('official workshops preserve nodes, resume and repeat', (
@@ -603,6 +686,123 @@ void main() {
       ),
       isEmpty,
     );
+  });
+
+  testWidgets('the active project stays visible in the top bar', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(960, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.createTempSync('nodeql-menu-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final firstPath = '${directory.path}/first.nodeql';
+    final secondPath = '${directory.path}/second.nodeql';
+    final project = jsonEncode({
+      'format': 'nodeql_project_v2',
+      'version': 2,
+      'workspace': {'roots': []},
+      'settings': {'autosaveEnabled': false},
+    });
+    File(firstPath).writeAsStringSync(project);
+    File(secondPath).writeAsStringSync(project);
+    File('${directory.path}/nodeql_projects.json').writeAsStringSync(
+      jsonEncode({
+        'activeProjectId': 'first',
+        'projects': [
+          {'id': 'first', 'name': 'Vertrieb & Umsatz_2026', 'path': firstPath},
+          {'id': 'second', 'name': 'Inventur Süd', 'path': secondPath},
+        ],
+      }),
+    );
+
+    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+    const menu = MethodChannel('nodeql/menu');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    late Completer<MethodCall> menuUpdate;
+    messenger.setMockMethodCallHandler(
+      pathProvider,
+      (_) async => directory.path,
+    );
+    messenger.setMockMethodCallHandler(menu, (call) async {
+      if (!menuUpdate.isCompleted) menuUpdate.complete(call);
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(pathProvider, null);
+      messenger.setMockMethodCallHandler(menu, null);
+    });
+
+    await tester.runAsync(() async {
+      menuUpdate = Completer<MethodCall>();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            translationControllerProvider.overrideWith(
+              (_) => _ReadyTranslationController(),
+            ),
+            pluginPaletteProvider.overrideWith(
+              (_) => _ReadyPluginPaletteController(),
+            ),
+            onboardingLaunchProvider.overrideWith(
+              (_) => _SeenOnboardingLaunchController(),
+            ),
+          ],
+          child: const NodeQlApp(),
+        ),
+      );
+      await menuUpdate.future.timeout(const Duration(seconds: 5));
+    });
+    await tester.pumpAndSettle();
+    final firstName = find.text('Vertrieb & Umsatz_2026');
+    expect(firstName.hitTestable(), findsOneWidget);
+    final initialPosition = tester.getTopLeft(firstName);
+    expect(initialPosition.dy, lessThan(68));
+
+    final toolbarScroll = find.ancestor(
+      of: find.byKey(const ValueKey<String>('run-sqlite')),
+      matching: find.byType(SingleChildScrollView),
+    );
+    await tester.drag(toolbarScroll, const Offset(-300, 0));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: toolbarScroll,
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position
+          .pixels,
+      greaterThan(0),
+    );
+    expect(firstName.hitTestable(), findsOneWidget);
+    expect(tester.getTopLeft(firstName), initialPosition);
+
+    await tester.runAsync(() async {
+      menuUpdate = Completer<MethodCall>();
+      await messenger
+          .handlePlatformMessage(
+            menu.name,
+            menu.codec.encodeMethodCall(
+              const MethodCall('recentProject', {'id': 'second'}),
+            ),
+            null,
+          )
+          .timeout(const Duration(seconds: 5));
+      await menuUpdate.future.timeout(const Duration(seconds: 5));
+    });
+    await tester.pumpAndSettle();
+    final secondName = find.text('Inventur Süd');
+    expect(firstName, findsNothing);
+    expect(secondName.hitTestable(), findsOneWidget);
+
+    await tester.binding.setSurfaceSize(const Size(1600, 1000));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('open-workshop')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('workshop-mode-exit')), findsOneWidget);
+    expect(secondName.hitTestable(), findsOneWidget);
   });
 
   testWidgets('renders localized workspace shell', (tester) async {
@@ -1831,6 +2031,16 @@ void main() {
       await choose('table', 'orders');
       await choose('left_column', 'c.id');
       await choose('right_column', 'orders.customer_id');
+      for (final (key, label) in [
+        ('left_column', 'c.id'),
+        ('right_column', 'orders.customer_id'),
+      ]) {
+        _expectSlotLabelCentered(
+          tester,
+          find.byKey(ValueKey('inline-slot-${join.id}-$key')),
+          label,
+        );
+      }
       await tester.tap(find.byKey(ValueKey('join-outcome-${join.id}')));
       await tester.pumpAndSettle();
       expect(find.text('Welche Zeilen sollen bleiben?'), findsOneWidget);
@@ -1952,6 +2162,11 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('OK'));
     await tester.pumpAndSettle();
+    _expectSlotLabelCentered(
+      tester,
+      columnsSlot,
+      'Orders.id, c."company,name"',
+    );
 
     final sql = const SqlCompiler().compileWorkspace(workspace.state.roots).sql;
     final db = sqlite3.openInMemory();
@@ -2444,6 +2659,17 @@ class _RecordingSqlRuntimeController extends SqlRuntimeController {
   Future<void> executeProgram(SqliteProgram program) async {
     executedSql.add(const SqliteDialectRenderer().render(program).sql);
   }
+}
+
+void _expectSlotLabelCentered(WidgetTester tester, Finder slot, String label) {
+  final paragraph = tester.renderObject<RenderParagraph>(
+    find.descendant(of: slot, matching: find.text(label)),
+  );
+  final firstGlyph = paragraph
+      .getBoxesForSelection(const TextSelection(baseOffset: 0, extentOffset: 1))
+      .single;
+  final labelCenter = paragraph.localToGlobal(firstGlyph.toRect().center);
+  expect(labelCenter.dy, closeTo(tester.getCenter(slot).dy, 0.5));
 }
 
 class _ReadyTranslationController extends TranslationController {
