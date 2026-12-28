@@ -4,7 +4,7 @@ import FlutterMacOS
 import IOKit.ps
 import Sparkle
 
-class MainFlutterWindow: NSWindow, AEAssessmentSessionDelegate {
+class MainFlutterWindow: NSWindow, NSWindowDelegate, AEAssessmentSessionDelegate {
   private var updaterController: SPUStandardUpdaterController?
   private var scopedUrls: [URL] = []
   private var menuChannel: FlutterMethodChannel?
@@ -147,7 +147,15 @@ class MainFlutterWindow: NSWindow, AEAssessmentSessionDelegate {
     configureUpdater(messenger: flutterViewController.engine.binaryMessenger)
     configureAssessment(messenger: flutterViewController.engine.binaryMessenger)
 
+    self.delegate = self
     super.awakeFromNib()
+  }
+
+  // The close button quits the app, so route it through the same request as
+  // Cmd+Q. Flutter can then ask about unsaved projects while the window exists.
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    NSApp.terminate(sender)
+    return false
   }
 
   private func configureAssessment(messenger: FlutterBinaryMessenger) {

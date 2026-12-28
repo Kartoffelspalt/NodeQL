@@ -81,15 +81,26 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
   static const _securityChannel = MethodChannel('nodeql/security_scope');
   static const int _maxPreviewRows = 500;
   final bool _readOnly;
+  int _sessionGeneration = 0;
+
+  bool _isCurrentSession(int generation) =>
+      mounted && generation == _sessionGeneration;
+
+  /// Restores a project's output and invalidates work started in another one.
+  void restoreSession(SqlRuntimeState snapshot) {
+    _sessionGeneration++;
+    state = snapshot;
+  }
 
   Future<void> pickDatabase() async {
+    final generation = _sessionGeneration;
     final file = await FilePicker.pickFile(
       dialogTitle: 'Select SQLite database',
       type: FileType.custom,
       allowedExtensions: <String>['db', 'sqlite', 'sqlite3'],
     );
     final sourcePath = await pickedFilePath(file);
-    if (sourcePath == null) return;
+    if (sourcePath == null || !_isCurrentSession(generation)) return;
 
     try {
       if (isMacOS) {
@@ -99,14 +110,19 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
       }
 
       final localDbPath = await _copyIntoSandbox(sourcePath: sourcePath);
+      if (!_isCurrentSession(generation)) return;
       await attachDatabasePath(localDbPath);
     } catch (e) {
+      if (!_isCurrentSession(generation)) return;
       state = state.copyWith(lastMessage: 'Failed to open database: $e');
     }
   }
 
   Future<void> attachDatabasePath(String dbPath) async {
-    if (!await fileAt(dbPath).exists()) {
+    final generation = _sessionGeneration;
+    final exists = await fileAt(dbPath).exists();
+    if (!_isCurrentSession(generation)) return;
+    if (!exists) {
       state = state.copyWith(lastMessage: 'Database file not found: $dbPath');
       return;
     }
@@ -128,13 +144,14 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
   /// project. Project loading must not leave a previous project's database
   /// attached when the next project has no database configured.
   void clearDatabase() {
-    state = const SqlRuntimeState();
+    restoreSession(const SqlRuntimeState());
   }
 
   Future<String> createEmptyDatabase({
     String? preferredName,
     String? directoryPath,
   }) async {
+    final generation = _sessionGeneration;
     final dbDir = directoryAt(
       directoryPath ??
           p.join((await getApplicationSupportDirectory()).path, 'nodeql_db'),
@@ -153,11 +170,12 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
     } finally {
       database.close();
     }
-    await attachDatabasePath(targetPath);
+    if (_isCurrentSession(generation)) await attachDatabasePath(targetPath);
     return targetPath;
   }
 
   Future<SqlExecutionResult> executeWithSnapshot(String sql) async {
+    final generation = _sessionGeneration;
     final dbPath = state.dbPath;
     if (dbPath == null) {
       const message = 'No database connected.';
@@ -174,7 +192,7 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
       changesDatabase = await runSqlTask(
         () => _containsWriteStatements(dbPath, sql),
       );
-      if (!mounted) {
+      if (!_isCurrentSession(generation)) {
         return const SqlExecutionResult(
           success: false,
           message: 'Runtime closed.',
@@ -195,7 +213,7 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
       final result = await runSqlTask(
         () => _runQuery(dbPath, sql, _maxPreviewRows, readOnly: readOnly),
       );
-      if (!mounted) {
+      if (!_isCurrentSession(generation)) {
         return const SqlExecutionResult(
           success: false,
           message: 'Runtime closed.',
@@ -219,14 +237,14 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
         changedDatabase: changesDatabase,
       );
     } catch (e) {
-      if (!mounted) {
+      if (snapshot != null) {
+        await _restoreSnapshot(dbPath, snapshot);
+      }
+      if (!_isCurrentSession(generation)) {
         return const SqlExecutionResult(
           success: false,
           message: 'Runtime closed.',
         );
-      }
-      if (snapshot != null) {
-        await _restoreSnapshot(dbPath, snapshot);
       }
       final message = 'Rolled back: $e';
       state = state.copyWith(
@@ -273,6 +291,7 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
     String sql, {
     required bool downloadedWorkshop,
   }) async {
+    final generation = _sessionGeneration;
     final dbPath = state.dbPath;
     if (dbPath == null && !downloadedWorkshop) {
       const message = 'No database connected.';
@@ -287,7 +306,7 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
           databasePath: downloadedWorkshop ? null : dbPath,
         ),
       );
-      if (!mounted) {
+      if (!_isCurrentSession(generation)) {
         return const SqlExecutionResult(
           success: false,
           message: 'Runtime closed.',
@@ -308,7 +327,7 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
         truncated: result.truncated,
       );
     } catch (e) {
-      if (!mounted) {
+      if (!_isCurrentSession(generation)) {
         return const SqlExecutionResult(
           success: false,
           message: 'Runtime closed.',

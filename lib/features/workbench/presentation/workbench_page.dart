@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show AppExitResponse;
 import 'package:nodeql/core/licenses/license_page.dart';
 import 'package:flutter/foundation.dart';
 import 'package:nodeql/core/platform/picked_file.dart';
@@ -34,6 +35,8 @@ import 'package:nodeql/features/workbench/presentation/engine/sql_runtime.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_result_export.dart';
 import 'package:nodeql/features/workbench/presentation/engine/workspace_engine.dart';
 import 'package:nodeql/features/workbench/presentation/engine/workspace_tabs.dart';
+import 'package:nodeql/features/workbench/presentation/engine/open_projects.dart';
+import 'package:nodeql/features/workbench/presentation/widgets/project_tabs_bar.dart';
 import 'package:nodeql/features/workbench/presentation/workbench_layout_controller.dart';
 import 'package:nodeql/features/workbench/presentation/scratch_style.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/block_shape_painter.dart';
@@ -468,6 +471,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   bool _autosaveReady = false;
   bool _openingExam = false;
   bool _projectLoadInProgress = false;
+  bool _projectPickerOpen = false;
+  bool _projectSaveAsInProgress = false;
   Timer? _livePreviewDebounce;
   String _lastLivePreviewSql = '';
   String? _livePreviewDatabasePath;
@@ -476,6 +481,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   bool _blockDiagnosticsRunning = false;
   int _blockDiagnosticsRunToken = 0;
   Future<void>? _pendingSave;
+  String? _savedFingerprint;
+  List<Map<String, dynamic>> _sessionEntries = <Map<String, dynamic>>[];
+  AppLifecycleListener? _exitListener;
+  bool _quitting = false;
   bool _startupHintShown = false;
   int _databaseBrowserKeyIndex = 0;
   int _onboardingImportKeyIndex = 0;
@@ -514,6 +523,12 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       workspaceTabsProvider.select((state) => state.revision),
       (_, _) => _scheduleAutosave(),
     );
+    ref.listenManual<String?>(
+      sqlRuntimeProvider.select((state) => state.dbPath),
+      (_, _) => _scheduleAutosave(),
+    );
+    _customSqlController.addListener(_scheduleAutosave);
+    _exitListener = AppLifecycleListener(onExitRequested: _handleExitRequest);
     unawaited(_initializeAutosave());
     unawaited(_initializeFirstRunOnboarding());
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -560,6 +575,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
       _menuChannel.setMethodCallHandler(null);
     }
+    _exitListener?.dispose();
+    _customSqlController.removeListener(_scheduleAutosave);
     _autosaveDebounce?.cancel();
     _livePreviewDebounce?.cancel();
     _workspaceFocus.dispose();
@@ -911,6 +928,17 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                       onWorkshop: _enterWorkshop,
                       onDiagnostics: () => _openBlockDiagnostics(context),
                     ),
+                    if (exam == null)
+                      ProjectTabsBar(
+                        projects: ref.watch(openProjectsProvider),
+                        activeProjectId: _activeProjectId,
+                        catalog: catalog,
+                        enabled: _canChangeProject && !_projectPickerOpen,
+                        onSelect: (id) => unawaited(_switchProject(id)),
+                        onClose: (id) => unawaited(_closeProject(id)),
+                        onOpen: () => unawaited(_openProject(context)),
+                        onNew: () => unawaited(_newProject(context)),
+                      ),
                     Expanded(
                       child: LayoutBuilder(
                         builder: (context, constraints) {
@@ -1246,7 +1274,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     required bool requiresManualExecution,
   }) {
     final normalizedSql = sql.trim();
-    if (_showCustomSqlEditor ||
+    if (_projectLoadInProgress ||
+        _showCustomSqlEditor ||
         databasePath == null ||
         normalizedSql.isEmpty ||
         requiresManualExecution) {
@@ -1274,22 +1303,31 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   }
 
   Future<void> _executeLivePreview(String sql, String databasePath) async {
-    if (!mounted || _livePreviewDatabasePath != databasePath) return;
+    if (!mounted ||
+        _projectLoadInProgress ||
+        _livePreviewDatabasePath != databasePath) {
+      return;
+    }
     if (_livePreviewExecuting) {
       _queuedLivePreviewSql = sql;
       return;
     }
     if (sql == _lastLivePreviewSql) return;
     _livePreviewExecuting = true;
+    final projectId = _activeProjectId;
     try {
       await ref.read(sqlRuntimeProvider.notifier).executeReadOnlyPreview(sql);
-      _lastLivePreviewSql = sql;
+      if (mounted && projectId == _activeProjectId) _lastLivePreviewSql = sql;
     } finally {
       _livePreviewExecuting = false;
       final queued = _queuedLivePreviewSql;
       _queuedLivePreviewSql = null;
-      if (queued != null && queued != _lastLivePreviewSql) {
-        unawaited(_executeLivePreview(queued, databasePath));
+      final queuedDatabasePath = _livePreviewDatabasePath;
+      if (mounted &&
+          queued != null &&
+          queued != _lastLivePreviewSql &&
+          queuedDatabasePath != null) {
+        unawaited(_executeLivePreview(queued, queuedDatabasePath));
       }
     }
   }
@@ -1361,6 +1399,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       }
     } finally {
       if (mounted) {
+        _captureActiveProject();
+        await _restoreOpenTabs();
+      }
+      if (mounted) {
         setState(() => _autosaveReady = true);
         await _syncRecentProjectsToNativeMenu();
       }
@@ -1401,17 +1443,25 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   }
 
   void _scheduleAutosave() {
-    if (!_autosaveReady ||
-        !_autosaveEnabledForProject ||
-        _projectLoadInProgress) {
-      _autosaveDebounce?.cancel();
-      return;
-    }
     _autosaveDebounce?.cancel();
+    if (!_autosaveReady || _projectLoadInProgress || _quitting) return;
     _autosaveDebounce = Timer(
       const Duration(milliseconds: 550),
-      _writeAutosave,
+      _persistSession,
     );
+  }
+
+  /// Keeps the tab markers and the on-disk session up to date.
+  Future<void> _persistSession() async {
+    if (!mounted || _projectLoadInProgress || _workshopMode) return;
+    _captureActiveProject();
+    await _writeAutosave();
+    if (!mounted || _quitting) return;
+    try {
+      await _saveProjectRegistry();
+    } catch (_) {
+      // Best-effort, like the autosave. The next change retries.
+    }
   }
 
   Future<void> _openExamMode() async {
@@ -1449,11 +1499,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final projectId = _activeProjectId;
     final payload = jsonEncode(_projectEnvelope());
     try {
-      final support = await getApplicationSupportDirectory();
+      final autosave = await _snapshotFile(projectId);
       if (_projectLoadInProgress || projectId != _activeProjectId) return;
-      final autosave = fileAt(
-        p.join(support.path, 'nodeql_autosave_$projectId.nodeql'),
-      );
       await autosave.writeAsString(payload, flush: true);
     } catch (_) {
       if (reportFailure) rethrow;
@@ -1461,228 +1508,479 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     }
   }
 
+  Future<File> _snapshotFile(String projectId) async {
+    final support = await getApplicationSupportDirectory();
+    return fileAt(p.join(support.path, 'nodeql_autosave_$projectId.nodeql'));
+  }
+
+  Future<void> _deleteSnapshot(String projectId) async {
+    final snapshot = await _snapshotFile(projectId);
+    if (await snapshot.exists()) await snapshot.delete();
+  }
+
+  /// The content to restore for a project: unsaved work from its snapshot, or
+  /// else its file. A null fingerprint means the content counts as saved.
+  Future<({String source, String? savedFingerprint})?> _readStoredProject(
+    String projectId, {
+    required String? path,
+    required String? savedFingerprint,
+  }) async {
+    final support = await getApplicationSupportDirectory();
+    String? snapshot;
+    for (final name in <String>[
+      'nodeql_autosave_$projectId.nodeql',
+      'nodeql_autosave_$projectId.sqp',
+      'scratchql_autosave_$projectId.scratchql',
+      'scratchql_autosave_$projectId.sqp',
+    ]) {
+      final file = fileAt(p.join(support.path, name));
+      if (!await file.exists()) continue;
+      snapshot = await _readBoundedProjectSource(file);
+      if (snapshot != null && snapshot.trim().isEmpty) snapshot = null;
+      break;
+    }
+    if (snapshot != null &&
+        savedFingerprint != null &&
+        projectFingerprint(snapshot) != savedFingerprint) {
+      return (source: snapshot, savedFingerprint: savedFingerprint);
+    }
+    if (path != null && await fileAt(path).exists()) {
+      try {
+        final source = await _readBoundedProjectSource(fileAt(path));
+        if (source != null && source.trim().isNotEmpty) {
+          return (source: source, savedFingerprint: null);
+        }
+      } catch (_) {}
+    }
+    if (snapshot == null) return null;
+    // Without a readable file or a recorded save, this work exists only here.
+    return (
+      source: snapshot,
+      savedFingerprint: savedFingerprint != null && path == null ? null : '',
+    );
+  }
+
+  Map<String, dynamic>? _sessionEntry(String projectId) =>
+      _sessionEntries.where((e) => e['id'] == projectId).firstOrNull;
+
   Future<bool> _restoreAutosave() async {
     await _loadProjectRegistry();
-    final active = _recentProjects
-        .where((p) => p['id'] == _activeProjectId)
-        .toList(growable: false);
-    if (active.isNotEmpty) {
-      _activeProjectName = active.first['name']?.toString();
-      _activeProjectBookmark = active.first['securityBookmark'] as String?;
-      _activeProjectPath = await _restoreProjectPath(active.first);
-      final activeProjectPath = _activeProjectPath;
-      if (activeProjectPath != null &&
-          await fileAt(activeProjectPath).exists()) {
-        try {
-          final source = await _readBoundedProjectSource(
-            fileAt(activeProjectPath),
-          );
-          if (source != null && source.trim().isNotEmpty) {
-            await _loadProjectPayload(source, projectPath: activeProjectPath);
-            return true;
-          }
-        } catch (_) {}
-      }
+    final session = _sessionEntry(_activeProjectId);
+    final entry =
+        session ??
+        _recentProjects.where((p) => p['id'] == _activeProjectId).firstOrNull;
+    if (entry != null) {
+      _activeProjectName = entry['name']?.toString();
+      _activeProjectBookmark = entry['securityBookmark'] as String?;
+      _activeProjectPath = await _restoreProjectPath(entry);
     }
-    final support = await getApplicationSupportDirectory();
-    final autosave = fileAt(
-      p.join(support.path, 'nodeql_autosave_$_activeProjectId.nodeql'),
+    final stored = await _readStoredProject(
+      _activeProjectId,
+      path: _activeProjectPath,
+      savedFingerprint: session?['savedFingerprint'] as String?,
     );
-    final legacySqpAutosave = fileAt(
-      p.join(support.path, 'nodeql_autosave_$_activeProjectId.sqp'),
-    );
-    final legacyScratchQlAutosave = fileAt(
-      p.join(support.path, 'scratchql_autosave_$_activeProjectId.scratchql'),
-    );
-    final legacyScratchQlSqpAutosave = fileAt(
-      p.join(support.path, 'scratchql_autosave_$_activeProjectId.sqp'),
-    );
-    final sourceFile = await autosave.exists()
-        ? autosave
-        : (await legacySqpAutosave.exists()
-              ? legacySqpAutosave
-              : (await legacyScratchQlAutosave.exists()
-                    ? legacyScratchQlAutosave
-                    : (await legacyScratchQlSqpAutosave.exists()
-                          ? legacyScratchQlSqpAutosave
-                          : null)));
-    if (sourceFile == null) return false;
-
-    final source = await _readBoundedProjectSource(sourceFile);
-    if (source == null || source.trim().isEmpty) return false;
-    await _loadProjectPayload(source);
+    if (stored == null) return false;
+    await _loadProjectPayload(stored.source, projectPath: _activeProjectPath);
+    _savedFingerprint = stored.savedFingerprint;
+    _customSqlController.text = session?['customSql'] as String? ?? '';
+    _showCustomSqlEditor = session?['showSqlEditor'] as bool? ?? false;
     return true;
   }
 
-  Future<void> _newProject(BuildContext context) async {
-    final catalog = ref.read(translationControllerProvider).catalog;
-    final createDb = ValueNotifier<bool>(true);
-    final autosaveProject = ValueNotifier<bool>(true);
-    final projectName = TextEditingController(text: 'NodeQL Project');
-    final dbName = TextEditingController(text: 'nodeql_project');
-    final yes = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: Text(catalog.text('project.new.title')),
-        content: ValueListenableBuilder<bool>(
-          valueListenable: createDb,
-          builder: (context, value, _) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(catalog.text('project.new.reset')),
-              const SizedBox(height: 10),
-              TextField(
-                controller: projectName,
-                decoration: InputDecoration(
-                  isDense: true,
-                  labelText: catalog.text('project.new.projectName'),
-                ),
+  /// Brings back the other tabs of the last run without activating them.
+  Future<void> _restoreOpenTabs() async {
+    if (_sessionEntries.isEmpty) return;
+    final open = ref.read(openProjectsProvider.notifier);
+    final active = open.find(_activeProjectId)!;
+    final restored = <OpenProject>[];
+    for (final entry in _sessionEntries) {
+      final id = '${entry['id']}';
+      if (id == _activeProjectId) {
+        restored.add(active);
+        continue;
+      }
+      try {
+        final path = await _restoreProjectPath(entry);
+        final stored = await _readStoredProject(
+          id,
+          path: path,
+          savedFingerprint: entry['savedFingerprint'] as String?,
+        );
+        if (stored == null) continue;
+        restored.add(
+          OpenProject(
+            id: id,
+            name: '${entry['name']}',
+            path: path,
+            bookmark: entry['securityBookmark'] as String?,
+            source: stored.source,
+            savedFingerprint:
+                stored.savedFingerprint ?? projectFingerprint(stored.source),
+            customSql: entry['customSql'] as String? ?? '',
+            showSqlEditor: entry['showSqlEditor'] as bool? ?? false,
+          ),
+        );
+      } catch (_) {
+        // One unreadable project must not keep the others closed.
+      }
+    }
+    if (!restored.contains(active)) restored.add(active);
+    if (mounted) open.replaceAll(restored);
+  }
+
+  Future<AppExitResponse> _handleExitRequest() async {
+    if (!_autosaveReady) return AppExitResponse.exit;
+    if (_projectLoadInProgress ||
+        _projectSaveAsInProgress ||
+        _projectPickerOpen) {
+      return AppExitResponse.cancel;
+    }
+    setState(() => _projectPickerOpen = true);
+    try {
+      await _pendingSave;
+      _autosaveDebounce?.cancel();
+      // In a workshop the canvas holds the exercise, not the project, which
+      // was captured when the workshop opened.
+      if (!_workshopMode) {
+        _captureActiveProject();
+        await _writeAutosave();
+      }
+      if (!mounted) return AppExitResponse.exit;
+      final dirty = ref
+          .read(openProjectsProvider)
+          .where((project) => project.isDirty)
+          .toList();
+      if (dirty.isNotEmpty) {
+        final catalog = ref.read(translationControllerProvider).catalog;
+        final save = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(catalog.text('project.quitTitle')),
+            content: Text(
+              catalog.text('project.quitMessage', {
+                'names': dirty.map((project) => project.name).join(', '),
+              }),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(catalog.text('project.closeCancel')),
               ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Checkbox(
-                    value: value,
-                    onChanged: (v) => createDb.value = v ?? false,
-                  ),
-                  Expanded(
-                    child: Text(catalog.text('project.new.createDatabase')),
-                  ),
-                ],
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: Text(catalog.text('project.quitDiscard')),
               ),
-              ValueListenableBuilder<bool>(
-                valueListenable: autosaveProject,
-                builder: (context, autosaveEnabled, _) => Row(
-                  children: [
-                    Checkbox(
-                      value: autosaveEnabled,
-                      onChanged: (v) => autosaveProject.value = v ?? true,
-                    ),
-                    Expanded(child: Text(catalog.text('project.new.autosave'))),
-                  ],
-                ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(catalog.text('project.quitSave')),
               ),
-              if (value)
-                TextField(
-                  controller: dbName,
-                  decoration: InputDecoration(
-                    isDense: true,
-                    labelText: catalog.text('project.new.databaseName'),
-                  ),
-                ),
             ],
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(catalog.text('common.no')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(catalog.text('common.yes')),
-          ),
-        ],
-      ),
-    );
-    if (yes == true) {
-      final selectedDirectory = kIsWeb
-          ? (await getApplicationSupportDirectory()).path
-          : await FilePicker.getDirectoryPath(
-              dialogTitle: catalog.text('project.new.directoryDialog'),
-            );
-      if (selectedDirectory == null) {
-        dbName.dispose();
-        projectName.dispose();
-        createDb.dispose();
-        return;
-      }
-      final projectDirectory = directoryAt(selectedDirectory);
-      await projectDirectory.create(recursive: true);
-      final rawProjectName = projectName.text.trim().isEmpty
-          ? catalog.text('project.untitled')
-          : projectName.text.trim();
-      final projectPath = await _availableProjectPath(
-        projectDirectory,
-        rawProjectName,
-      );
-      ref.read(workspaceProvider.notifier).resetWithRoot();
-      ref
-          .read(workspaceTabsProvider.notifier)
-          .resetToCurrentWorkspace(
-            name: catalog.text('tabs.defaultName', {'number': '1'}),
-          );
-      if (createDb.value) {
-        try {
-          await ref
-              .read(sqlRuntimeProvider.notifier)
-              .createEmptyDatabase(
-                preferredName: dbName.text,
-                directoryPath: projectDirectory.path,
-              );
-        } catch (e) {
-          ref
-              .read(sqlRuntimeProvider.notifier)
-              .setMessage(
-                catalog.text('project.createDatabaseFailed', {'error': e}),
-              );
+        );
+        if (save == null || !mounted) return AppExitResponse.cancel;
+        if (save) {
+          for (final project in dirty) {
+            if (!await _saveBeforeExit(project)) return AppExitResponse.cancel;
+          }
+        } else {
+          await _discardBeforeExit(dirty);
         }
       }
-      setState(() {
-        _activeProjectPath = projectPath;
-        _activeProjectId = 'project_${DateTime.now().millisecondsSinceEpoch}';
-        _activeProjectName = rawProjectName;
-        _autosaveEnabledForProject = autosaveProject.value;
-        _upsertRecentProject();
-      });
-      await fileAt(
-        projectPath,
-      ).writeAsString(jsonEncode(_projectEnvelope()), flush: true);
-      await _rememberProjectBookmark(projectPath);
-      _upsertRecentProject();
       await _saveProjectRegistry();
-      await _syncRecentProjectsToNativeMenu();
+      return AppExitResponse.exit;
+    } finally {
+      if (mounted) setState(() => _projectPickerOpen = false);
     }
-    dbName.dispose();
-    projectName.dispose();
-    createDb.dispose();
-    autosaveProject.dispose();
+  }
+
+  /// Returns false when the project is still unsaved, which keeps the app open.
+  Future<bool> _saveBeforeExit(OpenProject project) async {
+    final path = project.path;
+    if (path != null) {
+      try {
+        await fileAt(path).writeAsString(project.source, flush: true);
+      } on Object catch (error) {
+        if (mounted) _showSaveFailed(project.name, error);
+        return false;
+      }
+      final fingerprint = projectFingerprint(project.source);
+      if (project.id == _activeProjectId) _savedFingerprint = fingerprint;
+      ref
+          .read(openProjectsProvider.notifier)
+          .remember(
+            OpenProject(
+              id: project.id,
+              name: project.name,
+              path: path,
+              bookmark: project.bookmark,
+              source: project.source,
+              savedFingerprint: fingerprint,
+              runtime: project.runtime,
+              customSql: project.customSql,
+              showSqlEditor: project.showSqlEditor,
+            ),
+          );
+      return true;
+    }
+    // A project without a file needs "Save As", which works on the active one.
+    if (_workshopMode) {
+      _exitWorkshop();
+      await WidgetsBinding.instance.endOfFrame;
+    }
+    setState(() => _projectPickerOpen = false);
+    await _switchProject(project.id);
+    if (!mounted || _activeProjectId != project.id) return false;
+    await _saveProject(context);
+    if (!mounted) return false;
+    setState(() => _projectPickerOpen = true);
+    return _activeProjectId != project.id;
+  }
+
+  Future<void> _discardBeforeExit(List<OpenProject> dirty) async {
+    _quitting = true;
+    final open = ref.read(openProjectsProvider.notifier);
+    for (final project in dirty) {
+      await _deleteSnapshot(project.id);
+      final path = project.path;
+      if (path == null || !await fileAt(path).exists()) open.close(project.id);
+    }
+    final remaining = ref.read(openProjectsProvider);
+    if (!remaining.any((project) => project.id == _activeProjectId)) {
+      _activeProjectId =
+          remaining.firstOrNull?.id ??
+          'project_${DateTime.now().microsecondsSinceEpoch}';
+    }
+  }
+
+  void _showSaveFailed(String name, Object error) {
+    final catalog = ref.read(translationControllerProvider).catalog;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          catalog.text('project.saveFailed', {'name': name, 'error': error}),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _newProject(BuildContext context) async {
+    if (!_canChangeProject || _projectPickerOpen) return;
+    setState(() => _projectPickerOpen = true);
+    try {
+      final catalog = ref.read(translationControllerProvider).catalog;
+      final createDb = ValueNotifier<bool>(true);
+      final autosaveProject = ValueNotifier<bool>(true);
+      final projectName = TextEditingController(text: 'NodeQL Project');
+      final dbName = TextEditingController(text: 'nodeql_project');
+      final yes = await showDialog<bool>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: Text(catalog.text('project.new.title')),
+          content: ValueListenableBuilder<bool>(
+            valueListenable: createDb,
+            builder: (context, value, _) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(catalog.text('project.new.openTab')),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: projectName,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    labelText: catalog.text('project.new.projectName'),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Checkbox(
+                      value: value,
+                      onChanged: (v) => createDb.value = v ?? false,
+                    ),
+                    Expanded(
+                      child: Text(catalog.text('project.new.createDatabase')),
+                    ),
+                  ],
+                ),
+                ValueListenableBuilder<bool>(
+                  valueListenable: autosaveProject,
+                  builder: (context, autosaveEnabled, _) => Row(
+                    children: [
+                      Checkbox(
+                        value: autosaveEnabled,
+                        onChanged: (v) => autosaveProject.value = v ?? true,
+                      ),
+                      Expanded(
+                        child: Text(catalog.text('project.new.autosave')),
+                      ),
+                    ],
+                  ),
+                ),
+                if (value)
+                  TextField(
+                    controller: dbName,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      labelText: catalog.text('project.new.databaseName'),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(catalog.text('common.no')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(catalog.text('common.yes')),
+            ),
+          ],
+        ),
+      );
+      if (yes == true) {
+        final selectedDirectory = kIsWeb
+            ? (await getApplicationSupportDirectory()).path
+            : await FilePicker.getDirectoryPath(
+                dialogTitle: catalog.text('project.new.directoryDialog'),
+              );
+        if (selectedDirectory == null) {
+          dbName.dispose();
+          projectName.dispose();
+          createDb.dispose();
+          return;
+        }
+        final projectDirectory = directoryAt(selectedDirectory);
+        await projectDirectory.create(recursive: true);
+        final rawProjectName = projectName.text.trim().isEmpty
+            ? catalog.text('project.untitled')
+            : projectName.text.trim();
+        final projectPath = await _availableProjectPath(
+          projectDirectory,
+          rawProjectName,
+        );
+        await _pendingSave;
+        if (!mounted || !_canChangeProject) return;
+        _autosaveDebounce?.cancel();
+        await _writeAutosave();
+        if (!mounted || !_canChangeProject) return;
+        _captureActiveProject();
+        setState(() => _projectLoadInProgress = true);
+        try {
+          _autosaveDebounce?.cancel();
+          _livePreviewDebounce?.cancel();
+          ref.read(sqlRuntimeProvider.notifier).clearDatabase();
+          _customSqlController.clear();
+          _showCustomSqlEditor = false;
+          ref.read(workspaceProvider.notifier).resetWithRoot();
+          ref
+              .read(workspaceTabsProvider.notifier)
+              .resetToCurrentWorkspace(
+                name: catalog.text('tabs.defaultName', {'number': '1'}),
+              );
+          if (createDb.value) {
+            try {
+              await ref
+                  .read(sqlRuntimeProvider.notifier)
+                  .createEmptyDatabase(
+                    preferredName: dbName.text,
+                    directoryPath: projectDirectory.path,
+                  );
+            } catch (e) {
+              ref
+                  .read(sqlRuntimeProvider.notifier)
+                  .setMessage(
+                    catalog.text('project.createDatabaseFailed', {'error': e}),
+                  );
+            }
+          }
+          setState(() {
+            _activeProjectPath = projectPath;
+            _activeProjectId =
+                'project_${DateTime.now().microsecondsSinceEpoch}';
+            _activeProjectName = rawProjectName;
+            _savedFingerprint = null;
+            _autosaveEnabledForProject = autosaveProject.value;
+            _upsertRecentProject();
+          });
+          final payload = jsonEncode(_projectEnvelope());
+          await fileAt(projectPath).writeAsString(payload, flush: true);
+          _savedFingerprint = projectFingerprint(payload);
+          await _rememberProjectBookmark(projectPath);
+          _upsertRecentProject();
+          _captureActiveProject();
+          await _saveProjectRegistry();
+          await _syncRecentProjectsToNativeMenu();
+        } finally {
+          _projectLoadInProgress = false;
+          if (mounted) {
+            setState(() {});
+            _scheduleAutosave();
+          }
+        }
+      }
+      dbName.dispose();
+      projectName.dispose();
+      createDb.dispose();
+      autosaveProject.dispose();
+    } finally {
+      if (mounted) setState(() => _projectPickerOpen = false);
+    }
   }
 
   Future<void> _saveProjectAs(BuildContext context) async {
-    final catalog = ref.read(translationControllerProvider).catalog;
-    final serializedProject = jsonEncode(_projectEnvelope());
-    final savedFile = await FilePicker.saveFile(
-      dialogTitle: catalog.text('project.saveDialog'),
-      fileName: 'project.nodeql',
-      bytes: Uint8List.fromList(utf8.encode(serializedProject)),
-    );
-    // The browser download API returns null even after a successful download.
-    if (savedFile == null && !kIsWeb) return;
-    final path = kIsWeb
-        ? (_activeProjectPath ??
-              p.join(
-                (await getApplicationSupportDirectory()).path,
-                'project.nodeql',
-              ))
-        : savedFile!.toFilePath();
-    if (!mounted) return;
-    setState(() {
-      _activeProjectPath = path;
-      _activeProjectId = 'project_${DateTime.now().millisecondsSinceEpoch}';
-      _activeProjectName = _projectNameFromPath(path);
+    if (_projectLoadInProgress ||
+        _projectSaveAsInProgress ||
+        _projectPickerOpen) {
+      return;
+    }
+    setState(() => _projectSaveAsInProgress = true);
+    try {
+      final catalog = ref.read(translationControllerProvider).catalog;
+      final previousId = _activeProjectId;
+      final serializedProject = jsonEncode(_projectEnvelope());
+      final savedFile = await FilePicker.saveFile(
+        dialogTitle: catalog.text('project.saveDialog'),
+        fileName: 'project.nodeql',
+        bytes: Uint8List.fromList(utf8.encode(serializedProject)),
+      );
+      // The browser download API returns null even after a successful download.
+      if (savedFile == null && !kIsWeb) return;
+      final path = kIsWeb
+          ? (_activeProjectPath ??
+                p.join(
+                  (await getApplicationSupportDirectory()).path,
+                  'project.nodeql',
+                ))
+          : savedFile!.toFilePath();
+      if (!mounted) return;
+      setState(() {
+        _activeProjectPath = path;
+        _activeProjectId = 'project_${DateTime.now().millisecondsSinceEpoch}';
+        _activeProjectName = _projectNameFromPath(path);
+        _upsertRecentProject();
+      });
+      await fileAt(path).writeAsString(serializedProject, flush: true);
+      await _rememberProjectBookmark(path);
+      _savedFingerprint = projectFingerprint(serializedProject);
+      _captureActiveProject(replacingId: previousId);
+      await _deleteSnapshot(previousId);
+      await _writeAutosave();
       _upsertRecentProject();
-    });
-    await fileAt(path).writeAsString(serializedProject, flush: true);
-    await _rememberProjectBookmark(path);
-    _upsertRecentProject();
-    await _saveProjectRegistry();
-    await _syncRecentProjectsToNativeMenu();
+      await _saveProjectRegistry();
+      await _syncRecentProjectsToNativeMenu();
+    } finally {
+      if (mounted) setState(() => _projectSaveAsInProgress = false);
+    }
   }
 
   Future<void> _saveProject(BuildContext context) {
     final pendingSave = _pendingSave;
     if (pendingSave != null) return pendingSave;
+    if (!_autosaveReady || _projectLoadInProgress || _projectPickerOpen) {
+      return Future<void>.value();
+    }
 
     final save = _performSaveProject(context);
     _pendingSave = save;
@@ -1700,40 +1998,206 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       return;
     }
 
-    await fileAt(
-      path,
-    ).writeAsString(jsonEncode(_projectEnvelope()), flush: true);
+    final payload = jsonEncode(_projectEnvelope());
+    await fileAt(path).writeAsString(payload, flush: true);
+    _savedFingerprint = projectFingerprint(payload);
+    _captureActiveProject();
+    await _writeAutosave();
     _upsertRecentProject();
     await _saveProjectRegistry();
     await _syncRecentProjectsToNativeMenu();
   }
 
-  Future<void> _openProject(BuildContext context) async {
-    if (_projectLoadInProgress) return;
+  bool get _canChangeProject =>
+      _autosaveReady &&
+      !_projectLoadInProgress &&
+      !_projectSaveAsInProgress &&
+      !_executingCustomSql &&
+      !_blockDiagnosticsRunning;
+
+  void _captureActiveProject({String? replacingId}) {
     final catalog = ref.read(translationControllerProvider).catalog;
-    final result = await FilePicker.pickFile(
-      dialogTitle: catalog.text('project.openDialog'),
-      type: FileType.custom,
-      allowedExtensions: <String>['nodeql', 'scratchql', 'sqlq', 'sqp'],
-    );
-    final path = await pickedFilePath(result);
-    if (path == null) return;
-    if (!context.mounted) return;
-    final source = await _readProjectForOpening(context, path);
-    if (source == null) return;
-    final bookmark = await _createProjectBookmark(path);
-    final existing = _recentProjects
-        .where((p) => p['path'] == path)
-        .firstOrNull;
-    await _activateLoadedProject(
-      source: source,
-      projectId:
-          existing?['id']?.toString() ??
-          'project_${DateTime.now().millisecondsSinceEpoch}',
-      name: existing?['name']?.toString() ?? _projectNameFromPath(path),
-      path: path,
-      bookmark: bookmark,
-    );
+    final source = jsonEncode(_projectEnvelope());
+    ref
+        .read(openProjectsProvider.notifier)
+        .remember(
+          OpenProject(
+            id: _activeProjectId,
+            name: _activeProjectName ?? catalog.text('project.untitled'),
+            path: _activeProjectPath,
+            bookmark: _activeProjectBookmark,
+            source: source,
+            savedFingerprint: _savedFingerprint ??= projectFingerprint(source),
+            runtime: ref.read(sqlRuntimeProvider),
+            customSql: _customSqlController.text,
+            showSqlEditor: _showCustomSqlEditor,
+          ),
+          replacingId: replacingId,
+        );
+  }
+
+  Future<void> _openProject(BuildContext context) async {
+    if (!_canChangeProject || _projectPickerOpen) return;
+    setState(() => _projectPickerOpen = true);
+    try {
+      final catalog = ref.read(translationControllerProvider).catalog;
+      final result = await FilePicker.pickFiles(
+        dialogTitle: catalog.text('project.openDialog'),
+        type: FileType.custom,
+        allowedExtensions: <String>['nodeql', 'scratchql', 'sqlq', 'sqp'],
+      );
+      if (result.isEmpty || !context.mounted) return;
+      final paths = <String>{};
+      for (final selected in result) {
+        if (!context.mounted) return;
+        String? path;
+        try {
+          path = await pickedFilePath(
+            selected,
+            maximumBytes: ProjectFileLimits.maxSourceBytes,
+          );
+          if (path == null || !context.mounted || !paths.add(path)) continue;
+          final open = ref.read(openProjectsProvider.notifier).findByPath(path);
+          if (open != null) {
+            await _switchProject(open.id, fromPicker: true);
+            continue;
+          }
+          final source = await _readProjectForOpening(context, path);
+          if (source == null || !mounted) continue;
+          final bookmark = await _createProjectBookmark(path);
+          if (!mounted) return;
+          final existing = _recentProjects
+              .where((project) => project['path'] == path)
+              .firstOrNull;
+          await _activateLoadedProject(
+            source: source,
+            projectId:
+                existing?['id']?.toString() ??
+                'project_${DateTime.now().microsecondsSinceEpoch}',
+            name: existing?['name']?.toString() ?? _projectNameFromPath(path),
+            path: path,
+            bookmark: bookmark,
+          );
+        } on Object catch (error) {
+          if (!context.mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                catalog.text('project.openFailed', {
+                  'name': path == null ? selected.name : p.basename(path),
+                  'error': error,
+                }),
+              ),
+            ),
+          );
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _projectPickerOpen = false);
+    }
+  }
+
+  Future<void> _closeProject(String id) async {
+    if (!_canChangeProject || _projectPickerOpen) return;
+    final projects = ref.read(openProjectsProvider.notifier);
+    if (projects.find(id) == null) return;
+    await _pendingSave;
+    if (!mounted) return;
+    _captureActiveProject();
+    final project = projects.find(id)!;
+    final catalog = ref.read(translationControllerProvider).catalog;
+    setState(() => _projectPickerOpen = true);
+    bool? choice = project.isDirty ? null : false;
+    try {
+      choice ??= await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(catalog.text('project.closeTitle')),
+          content: Text(
+            catalog.text('project.closeMessage', {'name': project.name}),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(catalog.text('project.closeCancel')),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(catalog.text('project.closeDiscard')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(catalog.text('project.closeSave')),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _projectPickerOpen = false);
+    }
+    if (choice == null || !mounted) return;
+    if (choice) {
+      if (project.path == null || kIsWeb) {
+        await _switchProject(id);
+        if (!mounted) return;
+        await _saveProject(context);
+        // A cancelled Save As keeps the unsaved project open.
+        if (_activeProjectId == id) return;
+        id = _activeProjectId;
+      } else {
+        try {
+          await fileAt(
+            project.path!,
+          ).writeAsString(project.source, flush: true);
+        } on Object catch (error) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  catalog.text('project.saveFailed', {
+                    'name': project.name,
+                    'error': error,
+                  }),
+                ),
+              ),
+            );
+          }
+          return;
+        }
+      }
+    }
+    if (!mounted) return;
+    final remaining = ref
+        .read(openProjectsProvider)
+        .where((project) => project.id != id)
+        .toList();
+    if (_activeProjectId == id) {
+      if (remaining.isNotEmpty) {
+        await _switchProject(remaining.last.id);
+        if (_activeProjectId == id) return;
+      } else {
+        _autosaveDebounce?.cancel();
+        _livePreviewDebounce?.cancel();
+        ref.read(sqlRuntimeProvider.notifier).clearDatabase();
+        ref.read(workspaceProvider.notifier).resetWithRoot();
+        ref.read(workspaceTabsProvider.notifier).resetToCurrentWorkspace();
+        _customSqlController.clear();
+        setState(() {
+          _activeProjectId = 'project_${DateTime.now().microsecondsSinceEpoch}';
+          _activeProjectName = null;
+          _activeProjectPath = null;
+          _activeProjectBookmark = null;
+          _savedFingerprint = null;
+          _autosaveEnabledForProject = true;
+          _showCustomSqlEditor = false;
+        });
+        _captureActiveProject();
+      }
+    }
+    projects.close(id);
+    await _deleteSnapshot(id);
+    await _saveProjectRegistry();
+    if (mounted) setState(() {});
   }
 
   Future<String?> _readProjectForOpening(
@@ -2034,6 +2498,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     if (kIsWeb || _workshopMode) return;
     unawaited(ref.read(tutorialControllerProvider.notifier).initialize());
     _autosaveDebounce?.cancel();
+    if (_autosaveReady) _captureActiveProject();
     setState(() => _workshopMode = true);
   }
 
@@ -2434,7 +2899,11 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     return ProjectFilePaths.relativeDatabasePath(dbPath, projectPath);
   }
 
-  Future<void> _loadProjectPayload(String source, {String? projectPath}) async {
+  Future<void> _loadProjectPayload(
+    String source, {
+    String? projectPath,
+    SqlRuntimeState? sessionRuntime,
+  }) async {
     Map<String, dynamic>? decoded;
     try {
       decoded = jsonDecode(source) as Map<String, dynamic>;
@@ -2473,7 +2942,9 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       runtime['dbRelativePath'] as String?,
       projectPath,
     );
-    if (dbPath != null && dbPath.trim().isNotEmpty) {
+    if (sessionRuntime != null) {
+      ref.read(sqlRuntimeProvider.notifier).restoreSession(sessionRuntime);
+    } else if (dbPath != null && dbPath.trim().isNotEmpty) {
       await ref.read(sqlRuntimeProvider.notifier).attachDatabasePath(dbPath);
     }
   }
@@ -2554,6 +3025,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final projects = (decoded['projects'] as List<dynamic>? ?? <dynamic>[])
         .cast<Map<String, dynamic>>();
     _recentProjects = projects;
+    _sessionEntries = (decoded['openProjects'] as List<dynamic>? ?? <dynamic>[])
+        .cast<Map<String, dynamic>>();
   }
 
   Future<String?> _createProjectBookmark(String path) async {
@@ -2593,13 +3066,45 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final payload = <String, dynamic>{
       'activeProjectId': _activeProjectId,
       'projects': _recentProjects,
+      'openProjects': <Map<String, dynamic>>[
+        for (final project in ref.read(openProjectsProvider))
+          <String, dynamic>{
+            'id': project.id,
+            'name': project.name,
+            'path': project.path,
+            if (project.bookmark != null) 'securityBookmark': project.bookmark,
+            'savedFingerprint': project.savedFingerprint,
+            if (project.customSql.isNotEmpty) 'customSql': project.customSql,
+            'showSqlEditor': project.showSqlEditor,
+          },
+      ],
       'version': 1,
     };
-    await file.writeAsString(jsonEncode(payload), flush: true);
+    // Synchronous, so overlapping saves cannot interleave in the file.
+    file.writeAsStringSync(jsonEncode(payload), flush: true);
   }
 
-  Future<void> _switchProject(String projectId) async {
-    if (_projectLoadInProgress || projectId == _activeProjectId) return;
+  Future<void> _switchProject(
+    String projectId, {
+    bool fromPicker = false,
+  }) async {
+    if (!_canChangeProject ||
+        (_projectPickerOpen && !fromPicker) ||
+        projectId == _activeProjectId) {
+      return;
+    }
+    final open = ref.read(openProjectsProvider.notifier).find(projectId);
+    if (open != null) {
+      await _activateLoadedProject(
+        source: open.source,
+        projectId: open.id,
+        name: open.name,
+        path: open.path,
+        bookmark: open.bookmark,
+        session: open,
+      );
+      return;
+    }
     final target = _recentProjects
         .where((p) => p['id'] == projectId)
         .toList(growable: false);
@@ -2622,17 +3127,32 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     required String source,
     required String projectId,
     required String name,
-    required String path,
+    required String? path,
     required String? bookmark,
+    OpenProject? session,
   }) async {
-    if (_projectLoadInProgress) return;
+    if (!_canChangeProject) return;
+    await _pendingSave;
+    if (!mounted || !_canChangeProject) return;
+    _autosaveDebounce?.cancel();
+    await _writeAutosave();
+    if (!mounted || !_canChangeProject) return;
+    _captureActiveProject();
+    final previous = ref
+        .read(openProjectsProvider.notifier)
+        .find(_activeProjectId)!;
     _projectLoadInProgress = true;
     _autosaveDebounce?.cancel();
+    _livePreviewDebounce?.cancel();
+    _lastLivePreviewSql = '';
+    _livePreviewDatabasePath = null;
+    _queuedLivePreviewSql = null;
 
     final previousId = _activeProjectId;
     final previousName = _activeProjectName;
     final previousPath = _activeProjectPath;
     final previousBookmark = _activeProjectBookmark;
+    final previousFingerprint = _savedFingerprint;
     var loaded = false;
     try {
       // Set identity before the workspace emits its revision changes. The
@@ -2643,22 +3163,54 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         _activeProjectPath = path;
         _activeProjectBookmark = bookmark;
       });
-      await _loadProjectPayload(source, projectPath: path);
+      // Unset for saved content, so the loaded state becomes the reference.
+      _savedFingerprint = session != null && session.isDirty
+          ? session.savedFingerprint
+          : null;
+      await _loadProjectPayload(
+        source,
+        projectPath: path,
+        sessionRuntime: session?.runtime,
+      );
       if (!mounted) return;
+      _customSqlController.text = session?.customSql ?? '';
+      _showCustomSqlEditor = session?.showSqlEditor ?? false;
+      _captureActiveProject();
+      loaded = true;
       _upsertRecentProject();
       await _saveProjectRegistry();
       await _syncRecentProjectsToNativeMenu();
-      loaded = true;
-    } catch (_) {
+    } catch (error) {
+      if (loaded) return;
+      if (!mounted) return;
+      await _loadProjectPayload(
+        previous.source,
+        projectPath: previous.path,
+        sessionRuntime: previous.runtime,
+      );
+      _customSqlController.text = previous.customSql;
+      _showCustomSqlEditor = previous.showSqlEditor;
       if (!mounted) return;
       setState(() {
         _activeProjectId = previousId;
         _activeProjectName = previousName;
         _activeProjectPath = previousPath;
         _activeProjectBookmark = previousBookmark;
+        _savedFingerprint = previousFingerprint;
       });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ref.read(translationControllerProvider).catalog.text(
+              'project.openFailed',
+              {'name': name, 'error': error},
+            ),
+          ),
+        ),
+      );
     } finally {
       _projectLoadInProgress = false;
+      if (mounted) setState(() {});
       if (loaded && mounted) _scheduleAutosave();
     }
   }
