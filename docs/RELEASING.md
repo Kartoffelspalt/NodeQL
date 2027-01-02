@@ -99,6 +99,12 @@ merged. The server also checks the expected `dev` head, so a push or deletion
 during the job cannot be overwritten. The merged release commit must still be
 an ancestor of `master`.
 
+To start the same cleanup manually, open **Actions → Dev Branch Cleanup → Run
+workflow**, select `master`, and enter the number of the merged `dev`-to-`master`
+PR. The workflow verifies the PR and uses the same sync as the automatic run.
+The PR's original `dev` commit is the expected branch head, so a manual run also
+skips the sync when `dev` has advanced since the merge.
+
 ## Workshop Admin
 
 The [Workshop Admin repository](https://github.com/Kartoffelspalt/NodeQL-Workshop-Admin)
