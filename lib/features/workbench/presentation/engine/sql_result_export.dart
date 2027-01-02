@@ -30,16 +30,18 @@ String encodeSqlResultRows(
   final tsv = format == SqlResultExportFormat.tsv;
   final separator = tsv ? '\t' : ',';
   final specialCharacters = tsv ? RegExp(r'[\r\n]+') : RegExp(r'[,"\r\n]');
+  // Spreadsheets run cells starting with these characters as formulas. Pasted
+  // tab-separated text is also stripped of leading quotes and spaces first.
+  final formula = RegExp(tsv ? r'^[\s"]*[=+\-@]' : r'^[=+\-@\t\r]');
   String cell(String raw) {
-    // Spreadsheets run cells starting with these characters as formulas.
-    // Plain numbers such as -5 stay numbers.
-    final value =
-        raw.startsWith(RegExp(r'[=+\-@\t\r]')) && num.tryParse(raw) == null
-        ? "'$raw"
+    var value = tsv
+        ? raw.replaceAll('\t', ' ').replaceAll(specialCharacters, ' ')
         : raw;
-    if (tsv) {
-      return value.replaceAll('\t', ' ').replaceAll(specialCharacters, ' ');
+    // Plain numbers such as -5 stay numbers.
+    if (formula.hasMatch(value) && num.tryParse(raw) == null) {
+      value = "'$value";
     }
+    if (tsv) return value;
     if (!value.contains(specialCharacters)) return value;
     return '"${value.replaceAll('"', '""')}"';
   }

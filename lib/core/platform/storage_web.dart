@@ -8,6 +8,7 @@ export 'package:file/file.dart' show Directory, File;
 final FileSystem sessionFileSystem = MemoryFileSystem();
 
 File fileAt(String path) => sessionFileSystem.file(path);
+bool isLink(String path) => false;
 Directory directoryAt(String path) => sessionFileSystem.directory(path);
 Directory get temporaryDirectory =>
     directoryAt('/tmp')..createSync(recursive: true);

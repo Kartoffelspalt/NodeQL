@@ -3077,6 +3077,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       projectPath: projectPath,
       appDatabaseDirectory: p.join(support.path, 'nodeql_db'),
       trustedPaths: _trustedDatabases,
+      isLink: isLink,
     );
   }
 

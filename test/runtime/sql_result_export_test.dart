@@ -57,4 +57,13 @@ void main() {
       '\'=1+1\tb\n\'=HYPERLINK("x")\t\'@SUM(A1)\n\'+cmd\t\'-2+3\n-5\t+4.5',
     );
   });
+
+  test('quotes cannot hide a formula from a pasted TSV cell', () {
+    expect(
+      encodeSqlResultRows(const [
+        {'a': '"=1+1"', 'b': ' =1+1', 'c': '\n@SUM(A1)', 'd': ' -5'},
+      ], SqlResultExportFormat.tsv),
+      'a\tb\tc\td\n\'"=1+1"\t\' =1+1\t\' @SUM(A1)\t -5',
+    );
+  });
 }

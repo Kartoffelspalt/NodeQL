@@ -1,6 +1,7 @@
 @TestOn('mac-os || linux')
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -41,6 +42,31 @@ void main() {
       }
     });
   }
+
+  test('the Windows helper takes nothing from the writable folder', () {
+    const values = [r"C:\Temp\it's", '‘quoted’', 'digest'];
+    final arguments = windowsUpdateArguments(
+      parent: 42,
+      target: values[0],
+      installer: values[1],
+      digest: values[2],
+      work: r'C:\Temp\work',
+    );
+    expect(arguments, contains('-EncodedCommand'));
+    expect(arguments, isNot(contains('-File')));
+
+    final bytes = base64.decode(arguments.last);
+    final script = String.fromCharCodes([
+      for (var i = 0; i < bytes.length; i += 2) bytes[i] | bytes[i + 1] << 8,
+    ]);
+    final data = RegExp("FromBase64String\\('([^']*)'\\)").firstMatch(script)!;
+    final decoded = jsonDecode(utf8.decode(base64.decode(data[1]!))) as Map;
+    expect(decoded['target'], values[0]);
+    expect(decoded['installer'], values[1]);
+    expect(decoded['digest'], values[2]);
+    expect(script, isNot(contains('update.json')));
+    expect(script, contains('ReparsePoint'));
+  });
 
   test('the Windows helper locks and re-checks the installer', () {
     final script = windowsUpdateHelper;

@@ -42,8 +42,10 @@ const _constants = {
   'CURRENT_TIMESTAMP',
 };
 
+// Only SQLite's own whitespace separates tokens, and neither comment opener is
+// an operator, so the check reads an expression exactly as SQLite will.
 final _token = RegExp(
-  r'''\s*(?:('(?:[^']|'')*')|(\d+(?:\.\d+)?)|([\p{L}_][\p{L}\p{N}_]*)|(\|\||[-+*/%(),.]))''',
+  r'''[ \t\n\f\r]*(?:('(?:[^']|'')*')|(\d+(?:\.\d+)?)|([\p{L}_][\p{L}\p{N}_]*)|(\|\||-(?!-)|/(?!\*)|[+*%(),.]))''',
   unicode: true,
 );
 

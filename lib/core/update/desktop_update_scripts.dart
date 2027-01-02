@@ -3,14 +3,56 @@
 /// rights, so each platform verifies it again at that point.
 library;
 
+import 'dart:convert';
+
+/// Arguments that hand PowerShell the helper and its values directly, so that
+/// nothing it acts on can be edited in the user's temporary folder.
+List<String> windowsUpdateArguments({
+  required int parent,
+  required String target,
+  required String installer,
+  required String digest,
+  required String work,
+}) {
+  // Base64 keeps paths from ever being read as PowerShell code.
+  final data = base64.encode(
+    utf8.encode(
+      jsonEncode({
+        'parent': parent,
+        'target': target,
+        'installer': installer,
+        'digest': digest,
+        'work': work,
+      }),
+    ),
+  );
+  final script =
+      """
+\$data = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('$data')) | ConvertFrom-Json
+$windowsUpdateHelper""";
+  return [
+    '-NoProfile',
+    '-WindowStyle',
+    'Hidden',
+    '-EncodedCommand',
+    // PowerShell expects UTF-16LE.
+    base64.encode([
+      for (final unit in script.codeUnits) ...[unit & 0xff, unit >> 8],
+    ]),
+  ];
+}
+
 const windowsUpdateHelper = r'''
 $ErrorActionPreference = 'Stop'
-$digest = $args[0]
-$parent, $target, $installer = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'update.json') | ConvertFrom-Json
+$parent = $data.parent
+$target = $data.target
+$installer = $data.installer
+$digest = $data.digest
+$work = $data.work
 try {
   $process = Get-Process -Id ([int]$parent) -ErrorAction SilentlyContinue
-  $cancel = Join-Path $PSScriptRoot 'cancel'
-  [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot 'ready'), '')
+  $cancel = Join-Path $work 'cancel'
+  [System.IO.File]::WriteAllText((Join-Path $work 'ready'), '')
   if ($process) {
     for ($attempt = 0; !$process.WaitForExit(1000); $attempt++) {
       if ($attempt -ge 59 -or (Test-Path -LiteralPath $cancel)) { return }
@@ -26,6 +68,13 @@ try {
     if (-join ($hash | ForEach-Object { $_.ToString('x2') }) -ne $digest) {
       throw 'Update checksum mismatch'
     }
+    # While the file is open its folder cannot be swapped, but either one could
+    # already have been a link that can be pointed elsewhere.
+    foreach ($item in (Get-Item -LiteralPath $work), (Get-Item -LiteralPath $installer)) {
+      if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw 'Update files were redirected'
+      }
+    }
     $setup = Start-Process -FilePath $installer -Verb RunAs -PassThru -Wait -ArgumentList @(
       '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NORESTARTAPPLICATIONS',
       '/RESTARTEXITCODE=3010', ('/DIR="' + $target + '"')
@@ -39,7 +88,7 @@ try {
   }
   Start-Process -FilePath (Join-Path $target 'nodeql.exe') -WorkingDirectory $target
 } finally {
-  Remove-Item -LiteralPath $PSScriptRoot -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 ''';
 

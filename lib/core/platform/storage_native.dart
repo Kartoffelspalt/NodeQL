@@ -5,6 +5,7 @@ export 'package:path_provider/path_provider.dart'
     show getApplicationSupportDirectory;
 
 File fileAt(String path) => File(path);
+bool isLink(String path) => FileSystemEntity.isLinkSync(path);
 Directory directoryAt(String path) => Directory(path);
 Directory get temporaryDirectory => Directory.systemTemp;
 bool get isMacOS => Platform.isMacOS;

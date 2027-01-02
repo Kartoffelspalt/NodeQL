@@ -51,6 +51,7 @@ class ProjectFilePaths {
     String? projectPath,
     String? appDatabaseDirectory,
     Iterable<String> trustedPaths = const [],
+    bool Function(String path)? isLink,
     p.Context? context,
   }) {
     final paths = context ?? p.context;
@@ -59,6 +60,31 @@ class ProjectFilePaths {
         (appDatabaseDirectory != null &&
             paths.isWithin(appDatabaseDirectory, databasePath)) ||
         (projectPath != null &&
-            paths.isWithin(paths.dirname(projectPath), databasePath));
+            paths.isWithin(paths.dirname(projectPath), databasePath) &&
+            !_passesLink(
+              paths.dirname(projectPath),
+              databasePath,
+              isLink,
+              paths,
+            ));
+  }
+
+  /// A link shipped with a project could lead anywhere, so its folder only
+  /// vouches for paths that contain none. Links are not followed here.
+  static bool _passesLink(
+    String directory,
+    String target,
+    bool Function(String path)? isLink,
+    p.Context paths,
+  ) {
+    if (isLink == null) return false;
+    var current = directory;
+    for (final segment in paths.split(
+      paths.relative(target, from: directory),
+    )) {
+      current = paths.join(current, segment);
+      if (isLink(current)) return true;
+    }
+    return false;
   }
 }

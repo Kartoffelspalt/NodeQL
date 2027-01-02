@@ -83,4 +83,18 @@ void main() {
       isFalse,
     );
   });
+
+  test('a link inside the project folder is not trusted', () {
+    final posix = p.Context(style: p.Style.posix);
+    bool trusted(String database) => ProjectFilePaths.isTrustedDatabasePath(
+      database,
+      projectPath: '/home/u/Demo/demo.nodeql',
+      isLink: const {'/home/u/Demo/data', '/home/u/Demo/a.db'}.contains,
+      context: posix,
+    );
+
+    expect(trusted('/home/u/Demo/a.db'), isFalse);
+    expect(trusted('/home/u/Demo/data/b.db'), isFalse);
+    expect(trusted('/home/u/Demo/plain/b.db'), isTrue);
+  });
 }

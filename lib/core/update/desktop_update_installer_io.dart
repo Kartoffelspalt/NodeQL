@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -71,26 +70,18 @@ class DesktopUpdateInstaller {
       final hex = '$digest';
       final arguments = [pid.toString(), target, installer.path];
       if (windows) {
-        final helper = File(path.join(directory.path, 'install.ps1'));
-        await helper.writeAsString(windowsUpdateHelper);
-        await File(
-          path.join(directory.path, 'update.json'),
-        ).writeAsString(jsonEncode(arguments));
         await Process.start(
           path.join(
             Platform.environment['SystemRoot'] ?? r'C:\Windows',
             r'System32\WindowsPowerShell\v1.0\powershell.exe',
           ),
-          [
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-WindowStyle',
-            'Hidden',
-            '-File',
-            helper.path,
-            hex,
-          ],
+          windowsUpdateArguments(
+            parent: pid,
+            target: target,
+            installer: installer.path,
+            digest: hex,
+            work: directory.path,
+          ),
           mode: ProcessStartMode.detached,
         );
       } else {

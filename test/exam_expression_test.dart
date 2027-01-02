@@ -49,4 +49,19 @@ void main() {
       expect(isExamExpression(source, column), isFalse, reason: source);
     }
   });
+
+  test('rejects comment openers and spaces SQLite reads differently', () {
+    for (final source in [
+      "preis --'\n FROM secret --'",
+      'preis --1',
+      'preis /*1',
+      'preis\u00a0+ 1',
+      'preis +\ufeff1',
+    ]) {
+      expect(isExamExpression(source, column), isFalse, reason: source);
+    }
+    for (final source in ['preis - -1', "name || '--'", 'preis /\n 2']) {
+      expect(isExamExpression(source, column), isTrue, reason: source);
+    }
+  });
 }
