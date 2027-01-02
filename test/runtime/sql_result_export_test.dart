@@ -40,4 +40,21 @@ void main() {
       'name\tnote\tyear\nAda\tfirst\t\nGrace\tsecond\t1952',
     );
   });
+
+  test('spreadsheet formulas are exported as text', () {
+    const formulas = <Map<String, String>>[
+      {'=1+1': '=HYPERLINK("x")', 'b': '@SUM(A1)'},
+      {'=1+1': '+cmd', 'b': '-2+3'},
+      {'=1+1': '-5', 'b': '+4.5'},
+    ];
+
+    expect(
+      encodeSqlResultRows(formulas, SqlResultExportFormat.csv),
+      '\'=1+1,b\n"\'=HYPERLINK(""x"")",\'@SUM(A1)\n\'+cmd,\'-2+3\n-5,+4.5',
+    );
+    expect(
+      encodeSqlResultRows(formulas, SqlResultExportFormat.tsv),
+      '\'=1+1\tb\n\'=HYPERLINK("x")\t\'@SUM(A1)\n\'+cmd\t\'-2+3\n-5\t+4.5',
+    );
+  });
 }

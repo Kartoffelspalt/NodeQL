@@ -717,6 +717,14 @@ const builtInMessages = <String, Map<String, String>>{
         'Dieses Projekt verwendet das alte Format "{format}". NodeQL erstellt zuerst eine Sicherung und aktualisiert dann die Datei auf das aktuelle Format.',
     'project.upgrade.cancel': 'Abbrechen',
     'project.upgrade.confirm': 'Projekt aktualisieren',
+    'security.otherFiles.title': 'Diese Abfrage greift auf andere Dateien zu',
+    'security.otherFiles.message':
+        'Sie enthält ATTACH oder VACUUM und kann damit Dateien außerhalb der verbundenen Datenbank lesen oder anlegen. Führe sie nur aus, wenn du der Herkunft des Projekts vertraust.',
+    'security.otherFiles.confirm': 'Trotzdem ausführen',
+    'security.database.title': 'Datenbank außerhalb des Projekts öffnen?',
+    'security.database.message':
+        'Dieses Projekt verweist auf eine Datenbank, die weder in seinem Ordner liegt noch NodeQL bekannt ist. Verbinde sie nur, wenn du der Herkunft des Projekts vertraust.',
+    'security.database.confirm': 'Verbinden',
     'project.upgrade.completed': 'Projekt aktualisiert. Sicherung: {path}',
     'project.upgrade.failed':
         'Projekt konnte nicht aktualisiert werden: {error}',

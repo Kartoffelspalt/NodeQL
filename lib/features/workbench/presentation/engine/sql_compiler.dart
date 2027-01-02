@@ -200,18 +200,38 @@ class SqliteDialectRenderer {
       );
       if (next.sql.isNotEmpty) {
         var statementIndexOffset = 0;
+        // Consecutive GROUP BY or ORDER BY nodes form one comma list.
+        final listKeyword = switch (node.type) {
+          BlockType.sqlGroupBy => 'GROUP BY ',
+          BlockType.sqlOrderBy => 'ORDER BY ',
+          _ => null,
+        };
+        final continuesList =
+            listKeyword != null &&
+            node.next!.type == node.type &&
+            current.startsWith(listKeyword) &&
+            next.sql.startsWith(listKeyword);
+        final skipped = continuesList ? listKeyword.length : 0;
         if (buffer.isNotEmpty) {
-          final separator = _separatorBetween(node.type, node.next!.type);
+          final separator = continuesList
+              ? ', '
+              : _separatorBetween(node.type, node.next!.type);
           buffer.write(separator);
           if (separator.contains(';')) statementIndexOffset = 1;
         }
         final nextOffset = buffer.length;
-        buffer.write(next.sql);
+        buffer.write(next.sql.substring(skipped));
         spans.addAll(
           next.sourceMap.map(
-            (span) => span.shiftedBy(
-              nextOffset,
-              statementIndexOffset: statementIndexOffset,
+            // A continued clause no longer carries its keyword.
+            (span) => SqlNodeSourceSpan(
+              nodeId: span.nodeId,
+              nodeType: span.nodeType,
+              start:
+                  nextOffset +
+                  (span.start < skipped ? 0 : span.start - skipped),
+              end: nextOffset + span.end - skipped,
+              statementIndex: span.statementIndex + statementIndexOffset,
             ),
           ),
         );
@@ -412,11 +432,11 @@ class SqliteDialectRenderer {
       case BlockType.sqlFrom:
         return 'FROM ${_withTableAlias(node.inputs['table'] as String? ?? 'table_name', node)}';
       case BlockType.sqlWhere:
-        return 'WHERE ${_predicateFromInputs(node, fallback: '1 = 0', pluginBlocks: pluginBlocks, warnings: warnings, visited: visited)}';
+        return 'WHERE ${_grouped(node, _predicateFromInputs(node, fallback: '1 = 0', pluginBlocks: pluginBlocks, warnings: warnings, visited: visited))}';
       case BlockType.sqlAnd:
-        return 'AND ${_predicateFromInputs(node, fallback: '1 = 0', pluginBlocks: pluginBlocks, warnings: warnings, visited: visited)}';
+        return 'AND ${_grouped(node, _predicateFromInputs(node, fallback: '1 = 0', pluginBlocks: pluginBlocks, warnings: warnings, visited: visited))}';
       case BlockType.sqlOr:
-        return 'OR ${_predicateFromInputs(node, fallback: '1 = 0', pluginBlocks: pluginBlocks, warnings: warnings, visited: visited)}';
+        return 'OR ${_grouped(node, _predicateFromInputs(node, fallback: '1 = 0', pluginBlocks: pluginBlocks, warnings: warnings, visited: visited))}';
       case BlockType.sqlJoin:
         final joinType = _normalizedJoinType(node.inputs['join_type']);
         final table = node.inputs['table'] as String? ?? 'table_name';
@@ -458,19 +478,33 @@ class SqliteDialectRenderer {
       case BlockType.sqlGroupBy:
         return 'GROUP BY ${_compileReporterInputAny(node, const <String>['column', 'expr'], '${node.inputs['column'] ?? node.inputs['expr'] ?? 'id'}', pluginBlocks: pluginBlocks, warnings: warnings, visited: visited)}';
       case BlockType.sqlHaving:
-        return 'HAVING ${_havingPredicateFromInputs(node, pluginBlocks: pluginBlocks, warnings: warnings, visited: visited)}';
+        return 'HAVING ${_grouped(node, _havingPredicateFromInputs(node, pluginBlocks: pluginBlocks, warnings: warnings, visited: visited))}';
       case BlockType.sqlOrderBy:
         return 'ORDER BY ${_orderByFromInputs(node, pluginBlocks: pluginBlocks, warnings: warnings, visited: visited)}';
       case BlockType.sqlLimit:
         return _limitFromInputs(node, warnings);
       case BlockType.sqlUnion:
+        // Followed by its own SELECT node, the operator stands alone.
+        final chained =
+            node.next?.type == BlockType.sqlSelect &&
+            '${node.inputs['sql'] ?? ''}'.trim().isEmpty;
         final all =
             _isEnabled(node.inputs['all']) ||
             '${node.inputs['set_mode'] ?? ''}'.trim().toUpperCase() == 'ALL';
-        return 'UNION${all ? ' ALL' : ''} ${_subquerySql(node.inputs['sql'], fallback: 'SELECT 1')}';
+        final union = 'UNION${all ? ' ALL' : ''}';
+        if (chained) return union;
+        return '$union ${_subquerySql(node.inputs['sql'], fallback: 'SELECT 1')}';
       case BlockType.sqlIntersect:
+        if (node.next?.type == BlockType.sqlSelect &&
+            '${node.inputs['sql'] ?? ''}'.trim().isEmpty) {
+          return 'INTERSECT';
+        }
         return 'INTERSECT ${_subquerySql(node.inputs['sql'], fallback: 'SELECT 1')}';
       case BlockType.sqlExcept:
+        if (node.next?.type == BlockType.sqlSelect &&
+            '${node.inputs['sql'] ?? ''}'.trim().isEmpty) {
+          return 'EXCEPT';
+        }
         return 'EXCEPT ${_subquerySql(node.inputs['sql'], fallback: 'SELECT 1')}';
       case BlockType.sqlSubqueryIn:
         return _subqueryInPredicate(node);
@@ -773,11 +807,11 @@ class SqliteDialectRenderer {
       case BlockType.sqlRollback:
         return 'ROLLBACK';
       case BlockType.sqlSavepoint:
-        return 'SAVEPOINT ${node.inputs['name'] as String? ?? 'sp1'}';
+        return 'SAVEPOINT ${_sqlName(node.inputs['name'] ?? 'sp1')}';
       case BlockType.sqlRollbackToSavepoint:
-        return 'ROLLBACK TO SAVEPOINT ${node.inputs['name'] as String? ?? 'sp1'}';
+        return 'ROLLBACK TO SAVEPOINT ${_sqlName(node.inputs['name'] ?? 'sp1')}';
       case BlockType.sqlReleaseSavepoint:
-        return 'RELEASE SAVEPOINT ${node.inputs['name'] as String? ?? 'sp1'}';
+        return 'RELEASE SAVEPOINT ${_sqlName(node.inputs['name'] ?? 'sp1')}';
       case BlockType.sqlSetTransaction:
         warnings.add(
           'SQLite does not support SET TRANSACTION isolation levels.',
@@ -798,10 +832,10 @@ class SqliteDialectRenderer {
         return 'VACUUM${schema.isEmpty ? '' : ' ${_quoteSqlIdentifier(schema)}'}';
       case BlockType.sqlReindex:
         final target = '${node.inputs['target'] ?? ''}'.trim();
-        return 'REINDEX${target.isEmpty ? '' : ' $target'}';
+        return 'REINDEX${target.isEmpty ? '' : ' ${_sqlName(target)}'}';
       case BlockType.sqlAnalyze:
         final target = '${node.inputs['target'] ?? ''}'.trim();
-        return 'ANALYZE${target.isEmpty ? '' : ' $target'}';
+        return 'ANALYZE${target.isEmpty ? '' : ' ${_sqlName(target)}'}';
       case BlockType.sqlExplain:
         final mode = _oneOf(node.inputs['mode'], const <String>{
           'EXPLAIN',
@@ -976,6 +1010,13 @@ class SqliteDialectRenderer {
     final value = valueReporter != null
         ? reporterValue
         : '${node.inputs[valueKey] ?? ''}'.trim();
+    if ((operator == 'EXISTS' || operator == 'NOT EXISTS') &&
+        value.isNotEmpty) {
+      return _negatePredicate(
+        '$operator $value',
+        node.inputs['negated'] ?? node.inputs['negation'],
+      );
+    }
     if (column.isEmpty ||
         (value.isEmpty && operator != 'IS NULL' && operator != 'IS NOT NULL')) {
       final predicate = node.inputs['predicate'] as String? ?? fallback;
@@ -1210,6 +1251,8 @@ class SqliteDialectRenderer {
       'NOT IN',
       'BETWEEN',
       'NOT BETWEEN',
+      'EXISTS',
+      'NOT EXISTS',
     };
     return supported.contains(normalized) ? normalized : defaultValue;
   }
@@ -1260,6 +1303,19 @@ class SqliteDialectRenderer {
   dynamic _nonBlank(dynamic value) {
     if (value == null) return null;
     return '$value'.trim().isEmpty ? null : value;
+  }
+
+  /// Adds the NOT and parentheses chosen on a filter node.
+  String _grouped(BlockNode node, String predicate) {
+    final open = _oneOf(node.inputs['open'], const {
+      '(',
+      '((',
+      'NOT',
+      'NOT (',
+      'NOT ((',
+    }, '');
+    final close = _oneOf(node.inputs['close'], const {')', '))'}, '');
+    return '$open${open == 'NOT' ? ' ' : ''}$predicate$close';
   }
 
   String _negatePredicate(String predicate, dynamic negated) {
@@ -1475,6 +1531,17 @@ class SqliteDialectRenderer {
   String _quoteSqlIdentifier(String value) {
     return '"${value.trim().replaceAll('"', '""')}"';
   }
+
+  /// Keeps plain `name` and `schema.name` readable and quotes anything else,
+  /// so that a name field cannot continue with further statements.
+  String _sqlName(Object value) {
+    final name = '$value'.trim();
+    return _plainName.hasMatch(name) ? name : _quoteSqlIdentifier(name);
+  }
+
+  static final _plainName = RegExp(
+    r'^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$',
+  );
 
   String _compilePragma(BlockNode node, List<String> warnings) {
     final name = '${node.inputs['pragma'] ?? 'foreign_keys'}'

@@ -24,6 +24,7 @@ import 'package:nodeql/features/workbench/demo/web_demo_project.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_backwards_compiler.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_auto_execution_guard.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_compiler.dart';
+import 'package:nodeql/features/workbench/presentation/engine/sql_file_access.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_to_nodes_compiler.dart';
 import 'package:nodeql/features/workbench/presentation/engine/block_snap_diagnostics.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_labels.dart';
@@ -33,6 +34,8 @@ import 'package:nodeql/features/workbench/presentation/engine/sql_notice_localiz
 import 'package:nodeql/features/workbench/presentation/engine/plugin_registry.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_runtime.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_result_export.dart';
+import 'package:nodeql/features/workbench/presentation/engine/exam_node_guard.dart';
+import 'package:nodeql/features/workbench/presentation/engine/exam_expression.dart';
 import 'package:nodeql/features/workbench/presentation/engine/workspace_engine.dart';
 import 'package:nodeql/features/workbench/presentation/engine/workspace_tabs.dart';
 import 'package:nodeql/features/workbench/presentation/engine/open_projects.dart';
@@ -40,6 +43,7 @@ import 'package:nodeql/features/workbench/presentation/widgets/project_tabs_bar.
 import 'package:nodeql/features/workbench/presentation/workbench_layout_controller.dart';
 import 'package:nodeql/features/workbench/presentation/scratch_style.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/block_shape_painter.dart';
+import 'package:nodeql/features/workbench/presentation/widgets/exam_expression_dialog.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/join_node_content.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/database_browser_dialog.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/desktop_feature_notice.dart';
@@ -483,12 +487,21 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   Future<void>? _pendingSave;
   String? _savedFingerprint;
   List<Map<String, dynamic>> _sessionEntries = <Map<String, dynamic>>[];
+  final Set<String> _trustedDatabases = <String>{};
+  bool _newApproval = false;
+
+  /// The runtime section of a project whose database was not connected.
+  Map<String, dynamic>? _unconnectedDatabase;
   AppLifecycleListener? _exitListener;
   bool _quitting = false;
   bool _startupHintShown = false;
   int _databaseBrowserKeyIndex = 0;
   int _onboardingImportKeyIndex = 0;
-  bool _showCustomSqlEditor = false;
+  bool _sqlEditorRequested = false;
+
+  /// The free SQL editor does not exist during an exam, whatever a stored
+  /// session asks for.
+  bool get _showCustomSqlEditor => widget._exam == null && _sqlEditorRequested;
   bool _executingCustomSql = false;
   DateTime? _databaseBrowserLastKeyAt;
   DateTime? _onboardingImportLastKeyAt;
@@ -745,7 +758,13 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         : ref.watch(pluginPaletteProvider);
     final executionRoots = exam == null
         ? ref.read(workspaceTabsProvider.notifier).executionRoots()
-        : workspaceRoots;
+        : examSafeRoots(
+            workspaceRoots,
+            {for (final schema in runtime.schemas) schema.name: schema.columns},
+            examTabQueries(
+              ref.read(workspaceTabsProvider.notifier).toProjectJson(),
+            ),
+          );
     final compileResult = _compiler.compileWorkspace(
       executionRoots,
       pluginBlocks: pluginState.blocksByQualifiedId,
@@ -880,25 +899,23 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                     );
                                 return;
                               }
-                              ref
-                                  .read(sqlRuntimeProvider.notifier)
-                                  .executeProgram(compileResult.program);
-                              if (compileResult.warnings.isNotEmpty) {
-                                ref
-                                    .read(sqlRuntimeProvider.notifier)
-                                    .setMessage(
-                                      catalog.text(
-                                        'runtime.executedWithWarnings',
-                                        {
-                                          'warnings': _visibleCompileWarnings(
-                                            catalog: catalog,
-                                            mode: mode,
-                                            warnings: compileResult.warnings,
-                                          ),
-                                        },
-                                      ),
-                                    );
-                              }
+                              unawaited(
+                                _runProgram(
+                                  compileResult,
+                                  compileResult.warnings.isEmpty
+                                      ? null
+                                      : catalog.text(
+                                          'runtime.executedWithWarnings',
+                                          {
+                                            'warnings': _visibleCompileWarnings(
+                                              catalog: catalog,
+                                              mode: mode,
+                                              warnings: compileResult.warnings,
+                                            ),
+                                          },
+                                        ),
+                                ),
+                              );
                             },
                       columnLinkMode: columnLinkMode,
                       onColumnLinkModeChanged: exam?.enabled == false
@@ -1332,6 +1349,75 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     }
   }
 
+  Future<void> _runProgram(
+    SqlCompileResult compiled,
+    String? warningMessage,
+  ) async {
+    final runtime = ref.read(sqlRuntimeProvider.notifier);
+    final needsApproval = sqlAccessesOtherFiles(compiled.sql);
+    if (needsApproval) {
+      final projectId = _activeProjectId;
+      final approved = await _confirmRisk(
+        title: 'security.otherFiles.title',
+        message: 'security.otherFiles.message',
+        detail: compiled.sql,
+        confirm: 'security.otherFiles.confirm',
+      );
+      if (!approved || projectId != _activeProjectId) return;
+    }
+    final execution = runtime.executeProgram(
+      compiled.program,
+      allowOtherFiles: needsApproval,
+    );
+    if (warningMessage != null) runtime.setMessage(warningMessage);
+    await execution;
+  }
+
+  Future<bool> _confirmRisk({
+    required String title,
+    required String message,
+    required String detail,
+    required String confirm,
+  }) async {
+    final catalog = ref.read(translationControllerProvider).catalog;
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(catalog.text(title)),
+        content: SizedBox(
+          width: 520,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(catalog.text(message)),
+                const SizedBox(height: 12),
+                SelectableText(
+                  detail,
+                  style: const TextStyle(fontFamily: 'monospace'),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey<String>('security-cancel'),
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(catalog.text('common.cancel')),
+          ),
+          FilledButton(
+            key: const ValueKey<String>('security-confirm'),
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(catalog.text(confirm)),
+          ),
+        ],
+      ),
+    );
+    return approved ?? false;
+  }
+
   void _toggleCustomSqlEditor(String generatedSql) {
     if (!_showCustomSqlEditor &&
         _customSqlController.text.trim().isEmpty &&
@@ -1341,7 +1427,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         selection: TextSelection.collapsed(offset: generatedSql.length),
       );
     }
-    setState(() => _showCustomSqlEditor = !_showCustomSqlEditor);
+    setState(() => _sqlEditorRequested = !_sqlEditorRequested);
   }
 
   Future<void> _executeCustomSqlFromEditor() async {
@@ -1376,7 +1462,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
           result.roots,
           name: catalog.text('runtime.ideImportTab'),
         );
-    setState(() => _showCustomSqlEditor = false);
+    setState(() => _sqlEditorRequested = false);
     final warningSuffix = result.warnings.isEmpty
         ? ''
         : catalog.text('runtime.ideImportPartial', <String, Object?>{
@@ -1401,6 +1487,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       if (mounted) {
         _captureActiveProject();
         await _restoreOpenTabs();
+        // Only now does the registry list every tab again.
+        if (_newApproval) await _saveProjectRegistry();
       }
       if (mounted) {
         setState(() => _autosaveReady = true);
@@ -1583,7 +1671,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     await _loadProjectPayload(stored.source, projectPath: _activeProjectPath);
     _savedFingerprint = stored.savedFingerprint;
     _customSqlController.text = session?['customSql'] as String? ?? '';
-    _showCustomSqlEditor = session?['showSqlEditor'] as bool? ?? false;
+    _sqlEditorRequested = session?['showSqlEditor'] as bool? ?? false;
     return true;
   }
 
@@ -1870,9 +1958,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         try {
           _autosaveDebounce?.cancel();
           _livePreviewDebounce?.cancel();
+          _unconnectedDatabase = null;
           ref.read(sqlRuntimeProvider.notifier).clearDatabase();
           _customSqlController.clear();
-          _showCustomSqlEditor = false;
+          _sqlEditorRequested = false;
           ref.read(workspaceProvider.notifier).resetWithRoot();
           ref
               .read(workspaceTabsProvider.notifier)
@@ -2178,6 +2267,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       } else {
         _autosaveDebounce?.cancel();
         _livePreviewDebounce?.cancel();
+        _unconnectedDatabase = null;
         ref.read(sqlRuntimeProvider.notifier).clearDatabase();
         ref.read(workspaceProvider.notifier).resetWithRoot();
         ref.read(workspaceTabsProvider.notifier).resetToCurrentWorkspace();
@@ -2189,7 +2279,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
           _activeProjectBookmark = null;
           _savedFingerprint = null;
           _autosaveEnabledForProject = true;
-          _showCustomSqlEditor = false;
+          _sqlEditorRequested = false;
         });
         _captureActiveProject();
       }
@@ -2874,9 +2964,13 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final dbRelativePath = dbPath != null && projectPath != null
         ? _relativePathIfInsideProject(dbPath, projectPath)
         : null;
-    final runtimePayload = <String, dynamic>{'dbPath': dbPath};
+    var runtimePayload = <String, dynamic>{'dbPath': dbPath};
     if (dbRelativePath != null) {
       runtimePayload['dbRelativePath'] = dbRelativePath;
+    }
+    // A declined database stays in the project file as it was written.
+    if (dbPath == null && _unconnectedDatabase != null) {
+      runtimePayload = _unconnectedDatabase!;
     }
     return <String, dynamic>{
       'format': 'nodeql_project_v2',
@@ -2913,6 +3007,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     // first so projects without a database do not keep the previous project's
     // connection and query results.
     ref.read(sqlRuntimeProvider.notifier).clearDatabase();
+    _unconnectedDatabase = null;
 
     if (decoded == null || !_isProjectEnvelopeFormat(decoded['format'])) {
       _autosaveEnabledForProject = true;
@@ -2942,11 +3037,47 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       runtime['dbRelativePath'] as String?,
       projectPath,
     );
+    final named = dbPath != null && dbPath.trim().isNotEmpty;
     if (sessionRuntime != null) {
       ref.read(sqlRuntimeProvider.notifier).restoreSession(sessionRuntime);
-    } else if (dbPath != null && dbPath.trim().isNotEmpty) {
+      if (named &&
+          sessionRuntime.dbPath == null &&
+          !await _isTrustedDatabase(dbPath, projectPath)) {
+        _unconnectedDatabase = runtime;
+      }
+    } else if (named) {
+      // Decide before touching the path: even checking whether a network
+      // path exists would contact its server.
+      if (!await _isTrustedDatabase(dbPath, projectPath)) {
+        if (!mounted) return;
+        final approved = await _confirmRisk(
+          title: 'security.database.title',
+          message: 'security.database.message',
+          detail: dbPath,
+          confirm: 'security.database.confirm',
+        );
+        if (!mounted) return;
+        if (!approved) {
+          _unconnectedDatabase = runtime;
+          return;
+        }
+        _trustedDatabases.add(dbPath);
+        _newApproval = true;
+      }
       await ref.read(sqlRuntimeProvider.notifier).attachDatabasePath(dbPath);
     }
+  }
+
+  Future<bool> _isTrustedDatabase(String dbPath, String? projectPath) async {
+    // The browser file system only holds files the user put there.
+    if (kIsWeb) return true;
+    final support = await getApplicationSupportDirectory();
+    return ProjectFilePaths.isTrustedDatabasePath(
+      dbPath,
+      projectPath: projectPath,
+      appDatabaseDirectory: p.join(support.path, 'nodeql_db'),
+      trustedPaths: _trustedDatabases,
+    );
   }
 
   String? _resolveProjectDbPath(
@@ -3025,6 +3156,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final projects = (decoded['projects'] as List<dynamic>? ?? <dynamic>[])
         .cast<Map<String, dynamic>>();
     _recentProjects = projects;
+    _trustedDatabases.addAll(
+      (decoded['trustedDatabases'] as List<dynamic>? ?? <dynamic>[])
+          .whereType<String>(),
+    );
     _sessionEntries = (decoded['openProjects'] as List<dynamic>? ?? <dynamic>[])
         .cast<Map<String, dynamic>>();
   }
@@ -3063,6 +3198,12 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
 
   Future<void> _saveProjectRegistry() async {
     final file = await _registryFile();
+    // Databases in use were chosen or approved here, so reopening is silent.
+    _trustedDatabases.addAll([
+      ?ref.read(sqlRuntimeProvider).dbPath,
+      for (final project in ref.read(openProjectsProvider))
+        ?project.runtime?.dbPath,
+    ]);
     final payload = <String, dynamic>{
       'activeProjectId': _activeProjectId,
       'projects': _recentProjects,
@@ -3078,6 +3219,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
             'showSqlEditor': project.showSqlEditor,
           },
       ],
+      'trustedDatabases': _trustedDatabases.toList(),
       'version': 1,
     };
     // Synchronous, so overlapping saves cannot interleave in the file.
@@ -3174,7 +3316,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       );
       if (!mounted) return;
       _customSqlController.text = session?.customSql ?? '';
-      _showCustomSqlEditor = session?.showSqlEditor ?? false;
+      _sqlEditorRequested = session?.showSqlEditor ?? false;
       _captureActiveProject();
       loaded = true;
       _upsertRecentProject();
@@ -3189,7 +3331,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         sessionRuntime: previous.runtime,
       );
       _customSqlController.text = previous.customSql;
-      _showCustomSqlEditor = previous.showSqlEditor;
+      _sqlEditorRequested = previous.showSqlEditor;
       if (!mounted) return;
       setState(() {
         _activeProjectId = previousId;
@@ -4335,7 +4477,8 @@ class _WorkshopWorkspaceViewState
               .text('tutorial.download.queryRejected'),
         );
       } else {
-        await runtime.executeWithSnapshot(sql);
+        // Lessons can be imported, so they never reach other files.
+        await runtime.executeWithSnapshot(sql, allowOtherFiles: false);
       }
       if (mounted &&
           stepToken == _authoredLoadToken &&
@@ -6483,7 +6626,7 @@ class _PaletteState extends State<_Palette> {
         : candidates
               .where(
                 (block) =>
-                    _examBlockTypes.contains(block.type) &&
+                    examBlockTypes.contains(block.type) &&
                     (widget.category == SqlPaletteCategory.dataTypes ||
                         block.type != BlockType.sqlText),
               )
@@ -9591,8 +9734,19 @@ class _NodeView extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final engine = ref.read(workspaceProvider.notifier);
     final mode = ref.watch(sqlModeProvider);
-    final runtime = ref.watch(sqlRuntimeProvider);
+    var runtime = ref.watch(sqlRuntimeProvider);
     final exam = _ExamNodePolicy.maybeOf(context);
+    if (engine.tabQueries case final queries?) {
+      final schemas = examSchemas(engine.allBlocks(), {
+        for (final schema in runtime.schemas) schema.name: schema.columns,
+      }, queries());
+      runtime = SqlRuntimeState(
+        schemas: [
+          for (final table in schemas.entries)
+            TableSchema(name: table.key, columns: table.value),
+        ],
+      );
+    }
     final catalog =
         exam?.catalog ?? ref.watch(translationControllerProvider).catalog;
     final localeCode =
@@ -9611,7 +9765,12 @@ class _NodeView extends ConsumerWidget {
 
     final pluginShape = pluginBlock?.shape.name;
     final visualKind = blockVisualKind(node, pluginShape: pluginShape);
-    final template = _templateForNode(node, mode, localeCode, pluginBlock);
+    final template = _ExamNodePolicy.maybeOf(context) == null
+        ? _templateForNode(node, mode, localeCode, pluginBlock)
+        : _examTemplate(
+            node,
+            _templateForNode(node, mode, localeCode, pluginBlock),
+          );
     final effectiveDiagnostic =
         diagnostic ??
         (rejected ? _dragRejectedDiagnostic(catalog, mode) : null);
@@ -9829,13 +9988,18 @@ class _NodeView extends ConsumerWidget {
       var display = reporter == null
           ? '${node.inputs[key] ?? ''}'
           : _reporterLabelForSlot(reporter, localeCode, mode, key);
-      if (key == 'table' && display.isNotEmpty && display != 'table_name') {
+      final aliasSlot = engine.inputGuard != null;
+      if (!aliasSlot &&
+          key == 'table' &&
+          display.isNotEmpty &&
+          display != 'table_name') {
         display = _selectSourceWithAlias(node, display);
         if (joinTypeForNode(node) == 'SELF' && !display.contains(' ')) {
           display = '$display AS t2';
         }
       }
       final strings = joinStrings(localeCode);
+      if (key == 'table_alias' && display.isEmpty) display = 'AS';
       final isPlaceholder = display.isEmpty || display == 'table_name';
       return Tooltip(
         message: isPlaceholder
@@ -9895,6 +10059,7 @@ class _NodeView extends ConsumerWidget {
                 Positioned.fill(
                   child: JoinNodeContent(
                     node: node,
+                    showAlias: engine.inputGuard != null,
                     sourceTable: sourceTables.isEmpty
                         ? null
                         : sourceTables.join(' + '),
@@ -10007,9 +10172,30 @@ class _NodeView extends ConsumerWidget {
             requiresReporterInput(node.type, slot.inputKey);
         return GestureDetector(
           key: ValueKey<String>('inline-slot-${node.id}-${slot.inputKey}'),
-          onTap: requiresReporter
+          onTap: requiresReporter && engine.inputGuard == null
               ? null
               : () async {
+                  if (requiresReporter) {
+                    final operator = '${node.inputs['operator'] ?? ''}'
+                        .toUpperCase();
+                    final built = await _buildExpression(
+                      context,
+                      node,
+                      engine,
+                      runtime,
+                      localeCode,
+                      subqueries: true,
+                      separators: operator.endsWith('IN')
+                          ? const [',']
+                          : operator.endsWith('BETWEEN')
+                          ? const ['AND']
+                          : const [],
+                    );
+                    if (built != null) {
+                      engine.updateInput(node, slot.inputKey, built);
+                    }
+                    return;
+                  }
                   if (slot.reporter != null) {
                     await _editReporterSlot(
                       context: context,
@@ -10099,6 +10285,21 @@ class _NodeView extends ConsumerWidget {
       },
     );
   }
+
+  /// Exam filters additionally offer NOT and parentheses.
+  String _examTemplate(BlockNode node, String template) => switch (node.type) {
+    BlockType.sqlWhere ||
+    BlockType.sqlAnd ||
+    BlockType.sqlOr ||
+    BlockType.sqlHaving => '[open] $template [close]',
+    // The second query is the SELECT node below, not typed SQL.
+    BlockType.sqlUnion ||
+    BlockType.sqlIntersect ||
+    BlockType.sqlExcept => template.replaceAll(' [sql]', ''),
+    BlockType.sqlWith => 'WITH [name] AS [query_tab]',
+    BlockType.sqlSelect => '$template AS [table_alias]',
+    _ => template,
+  };
 
   String _templateForNode(
     BlockNode node,
@@ -10781,11 +10982,14 @@ class _NodeView extends ConsumerWidget {
     final rawLower = rawKey.toLowerCase();
     final normalized = text.toLowerCase();
     final inputKey = sqlInputKey(rawKey);
+    if (text.startsWith('@query:')) return _queryLabel(text);
     if (text.isEmpty) {
-      if (inputKey == 'table_alias') return 'No Alias';
+      if (inputKey == 'query_tab') return '?';
+      if (inputKey == 'table_alias') return '·';
       if (inputKey == 'select_mode') return 'ALL';
       if (inputKey == 'set_mode') return '—';
       if (inputKey == 'negation') return '—';
+      if (inputKey == 'open' || inputKey == 'close') return '·';
       if (inputKey == 'if_not_exists' ||
           inputKey == 'if_exists' ||
           inputKey == 'unique' ||
@@ -11000,6 +11204,51 @@ class _NodeView extends ConsumerWidget {
     }
   }
 
+  static const _expressionOption = 'ƒ(x) …';
+
+  /// The other tabs as subquery choices: stored reference and name.
+  List<(String, String)> _otherTabs(WorkspaceController engine) => [
+    for (final (id, name)
+        in engine.otherTabs?.call() ?? const <(String, String)>[])
+      (examQueryReference(id, name), name),
+  ];
+
+  /// `⟨Query 2⟩` for a stored subquery reference.
+  String _queryLabel(String reference) =>
+      '⟨${reference.split(':').skip(2).join(':')}⟩';
+
+  Future<String?> _buildExpression(
+    BuildContext context,
+    BlockNode node,
+    WorkspaceController engine,
+    SqlRuntimeState runtime,
+    String localeCode, {
+    List<String> separators = const [],
+    bool subqueries = false,
+  }) {
+    final guard = engine.inputGuard!;
+    bool isExpression(String source) => guard('column', source) != null;
+    return showExamExpressionDialog(
+      context: context,
+      columns: _availableColumns(node, runtime, engine),
+      functions: examFunctions.keys.toList(growable: false),
+      localeCode: localeCode,
+      contextMenuBuilder: _nodeInputContextMenu,
+      separators: separators,
+      queries: subqueries ? _otherTabs(engine) : const [],
+      isValid: (source) {
+        if (source.isEmpty) return false;
+        if (separators.contains(',')) {
+          return splitSqlProjectionList(source).every(isExpression);
+        }
+        if (separators.contains('AND')) {
+          return splitSqlRange(source, isExpression);
+        }
+        return isExpression(source);
+      },
+    );
+  }
+
   Future<void> _editSlot({
     required BuildContext context,
     required String slotKey,
@@ -11035,6 +11284,16 @@ class _NodeView extends ConsumerWidget {
         selectedTable: selectedTable,
         hasJoins: joined != null,
         localeCode: localeCode,
+        aggregates: engine.inputGuard != null,
+        buildExpression: engine.inputGuard == null
+            ? null
+            : () =>
+                  _buildExpression(context, node, engine, runtime, localeCode),
+        distinct: '${node.inputs['distinct'] ?? ''}' == 'true',
+        onDistinct: engine.inputGuard == null
+            ? null
+            : (distinct) =>
+                  engine.updateInput(node, 'distinct', distinct ? 'true' : ''),
       );
       if (picked != null) {
         engine.updateInput(node, mappedKey, picked);
@@ -11063,8 +11322,23 @@ class _NodeView extends ConsumerWidget {
           localeCode: localeCode,
         ),
       );
+      if (picked == _expressionOption && context.mounted) {
+        final built = await _buildExpression(
+          context,
+          node,
+          engine,
+          runtime,
+          localeCode,
+        );
+        if (built != null) {
+          engine.updateInput(node, mappedKey, built);
+        }
+        return;
+      }
       if (picked != null) {
-        if (mappedKey == 'columns') {
+        if (mappedKey == 'open' || mappedKey == 'close') {
+          engine.updateInput(node, mappedKey, picked == '·' ? '' : picked);
+        } else if (mappedKey == 'columns') {
           final current = '${node.inputs[mappedKey] ?? ''}';
           if (picked.startsWith('__REMOVE__:')) {
             final column = picked.substring('__REMOVE__:'.length);
@@ -11123,11 +11397,50 @@ class _NodeView extends ConsumerWidget {
       ),
     );
     if (parsed != null) {
+      final previous = _tableQualifier(node);
       engine.updateInput(
         node,
         mappedKey,
         _normalizeInputValue(mappedKey, parsed),
       );
+      if (mappedKey == 'table_alias' && engine.inputGuard != null) {
+        _renameQualifier(node, engine, previous, _tableQualifier(node));
+      }
+    }
+  }
+
+  /// The name the columns of a SELECT or JOIN table are qualified with.
+  String _tableQualifier(BlockNode node) {
+    final alias = '${node.inputs['table_alias'] ?? ''}'.trim();
+    return alias.isNotEmpty ? alias : '${node.inputs['table'] ?? ''}'.trim();
+  }
+
+  /// Columns picked before an alias was set follow the new name.
+  void _renameQualifier(
+    BlockNode node,
+    WorkspaceController engine,
+    String from,
+    String to,
+  ) {
+    if (from.isEmpty || to.isEmpty || from == to) return;
+    final reference = RegExp(
+      '(?<![\\w."\'])${RegExp.escape(from)}\\.',
+      unicode: true,
+    );
+    final query = _queryOf(node, engine);
+    for (BlockNode? next = query; next != null; next = next.next) {
+      if (next != query && next.type == BlockType.sqlSelect) break;
+      for (final key in const [
+        'columns',
+        'column',
+        'expr',
+        'left_column',
+        'right_column',
+      ]) {
+        final value = next.inputs[key];
+        if (value is! String || !value.contains(reference)) continue;
+        engine.updateInput(next, key, value.replaceAll(reference, '$to.'));
+      }
     }
   }
 
@@ -11308,6 +11621,9 @@ class _NodeView extends ConsumerWidget {
       'pragma_value',
       'explain_mode',
       'alter_action',
+      'open',
+      'close',
+      'query_tab',
     };
     final dropdownMapped = <String>{
       'table',
@@ -11386,7 +11702,15 @@ class _NodeView extends ConsumerWidget {
       // dropdown only contains `*`, so reopening the displayed `id` leaves a
       // modal overlay in front of all following slots with no matching choice.
       final current = '${node.inputs[mappedKey] ?? ''}'.trim();
-      final options = <String>[if (current.isNotEmpty) current, '*', ...cols];
+      final options = <String>[
+        if (current.isNotEmpty) current,
+        '*',
+        ...cols,
+        if (node.type == BlockType.sqlOrderBy && engine.inputGuard != null)
+          ...examSelectAliases(engine.allBlocks()),
+        if (engine.inputGuard != null && !isJoinType(node.type))
+          _expressionOption,
+      ];
       return _distinctInlineOptions(
         isJoinType(node.type)
             ? options.where((value) => value != '*')
@@ -11414,7 +11738,7 @@ class _NodeView extends ConsumerWidget {
       if (isJoinType(node.type)) {
         return const ['=', '!=', '<>', '>', '>=', '<', '<='];
       }
-      return const <String>[
+      return <String>[
         '=',
         '!=',
         '<>',
@@ -11430,7 +11754,20 @@ class _NodeView extends ConsumerWidget {
         'NOT BETWEEN',
         'IS NULL',
         'IS NOT NULL',
+        if (engine.inputGuard != null) ...const ['EXISTS', 'NOT EXISTS'],
       ];
+    }
+
+    if (mappedKey == 'query_tab') {
+      return [for (final (reference, _) in _otherTabs(engine)) reference];
+    }
+
+    if (mappedKey == 'open') {
+      return const <String>['·', '(', '((', 'NOT', 'NOT (', 'NOT (('];
+    }
+
+    if (mappedKey == 'close') {
+      return const <String>['·', ')', '))'];
     }
 
     if (mappedKey == 'select_mode') {
@@ -11570,7 +11907,10 @@ class _NodeView extends ConsumerWidget {
     SqlRuntimeState runtime,
     WorkspaceController engine,
   ) {
-    final joined = _joinedSelectOptions(node, runtime);
+    // Exam answers cannot be typed, so every clause of a joined query has to
+    // list the columns of all its tables.
+    final query = engine.inputGuard == null ? node : _queryOf(node, engine);
+    final joined = _joinedSelectOptions(query, runtime);
     if (joined != null) return joined.columns;
     final linkedSource = engine.columnSourceForNode(node.id);
     if (linkedSource != null) {
@@ -11594,6 +11934,20 @@ class _NodeView extends ConsumerWidget {
               .toSet()
               .toList(growable: false)
         : schema.first.columns;
+  }
+
+  /// The SELECT node whose chain contains [node], or [node] itself.
+  BlockNode _queryOf(BlockNode node, WorkspaceController engine) {
+    var query = node;
+    for (final block in engine.allBlocks()) {
+      if (block.type != BlockType.sqlSelect) continue;
+      // The closest SELECT above wins: UNION adds a second one to a chain.
+      for (var next = block.next; next != null; next = next.next) {
+        if (next.type == BlockType.sqlSelect) break;
+        if (next.id == node.id) query = block;
+      }
+    }
+    return query;
   }
 
   ({List<String> columns, Map<String, String> baseReferences})?
@@ -11672,6 +12026,19 @@ class _NodeView extends ConsumerWidget {
     SqlRuntimeState runtime,
     WorkspaceController engine,
   ) {
+    if (engine.inputGuard != null &&
+        isJoinType(node.type) &&
+        (mappedKey == 'left_column' || mappedKey == 'right_column')) {
+      return <String>{
+        for (final table in engine.sourceTablesBeforeNode(node.id))
+          ..._qualifiedColumnsForTable(runtime, table),
+        if ('${node.inputs['table'] ?? ''}'.trim().isNotEmpty)
+          ..._qualifiedColumnsForTable(
+            runtime,
+            _selectSourceWithAlias(node, '${node.inputs['table']}'),
+          ),
+      }.toList(growable: false);
+    }
     final linkedSource = engine.columnSourceForNode(node.id);
     if (mappedKey != 'right_column' && linkedSource != null) {
       final linkedColumns = engine.outputColumnsForNode(linkedSource.id);
@@ -11749,24 +12116,59 @@ class _NodeView extends ConsumerWidget {
     required String selectedTable,
     required bool hasJoins,
     required String localeCode,
+    bool aggregates = false,
+    Future<String?> Function()? buildExpression,
+    bool distinct = false,
+    ValueChanged<bool>? onDistinct,
   }) {
     final catalog = _nodeEditorCatalog(context);
     var selectAll = currentValue.trim() == '*';
+    var distinctRows = distinct;
+    var countRows = false;
+    var countRowsAlias = '';
+    final aggregated = <String, String>{};
     final selectedColumns = <String>{};
     final aliases = <String, String>{};
     final dateTimeColumns = <String>{};
     for (final projection in _selectedColumns(currentValue)) {
       final parts = _projectionParts(projection);
+      var projected = parts.expression;
+      String? aggregate;
+      if (aggregates) {
+        if (projected.toUpperCase() == 'COUNT(*)') {
+          countRows = true;
+          countRowsAlias = parts.alias;
+          continue;
+        }
+        final call = RegExp(
+          '^(${examAggregates.join('|')})\\((.+)\\)\$',
+          caseSensitive: false,
+        ).firstMatch(projected);
+        final inner = call?.group(2)?.trim();
+        // Other expressions, such as a second aggregate of the same column,
+        // stay whole entries.
+        if (call != null &&
+            columns.contains(
+              baseColumnReferences[inner!.toLowerCase()] ?? inner,
+            ) &&
+            !selectedColumns.contains(
+              baseColumnReferences[inner.toLowerCase()] ?? inner,
+            )) {
+          aggregate = call.group(1)!.toUpperCase();
+          projected = call.group(2)!.trim();
+        }
+      }
       final dateTimeMatch = RegExp(
         r"^datetime\(\s*(.+?)\s*,\s*'unixepoch'\s*\)$",
         caseSensitive: false,
-      ).firstMatch(parts.expression);
-      final expression = dateTimeMatch?.group(1)?.trim() ?? parts.expression;
+      ).firstMatch(projected);
+      final expression = dateTimeMatch?.group(1)?.trim() ?? projected;
       final column =
           baseColumnReferences[expression.toLowerCase()] ?? expression;
       if (column.isEmpty) continue;
       selectedColumns.add(column);
       aliases[column] = parts.alias;
+      if (aggregate != null) aggregated[column] = aggregate;
       if (dateTimeMatch != null) dateTimeColumns.add(column);
     }
     final options = <String>{...columns, ...selectedColumns};
@@ -11794,6 +12196,7 @@ class _NodeView extends ConsumerWidget {
                   ),
                 ),
                 CheckboxListTile(
+                  key: const ValueKey<String>('select-all-columns'),
                   value: selectAll,
                   secondary: const Icon(Icons.select_all),
                   title: Text(simpleAllColumnsLabel(localeCode)),
@@ -11801,6 +12204,8 @@ class _NodeView extends ConsumerWidget {
                     setDialogState(() {
                       selectAll = selected == true;
                       if (selectAll) {
+                        countRows = false;
+                        aggregated.clear();
                         selectedColumns.clear();
                         aliases.clear();
                         dateTimeColumns.clear();
@@ -11808,6 +12213,61 @@ class _NodeView extends ConsumerWidget {
                     });
                   },
                 ),
+                if (aggregates) ...[
+                  CheckboxListTile(
+                    key: const ValueKey<String>('select-count-rows'),
+                    value: countRows,
+                    secondary: const Icon(Icons.functions_rounded),
+                    title: const Text('COUNT(*)'),
+                    onChanged: (selected) => setDialogState(() {
+                      countRows = selected == true;
+                      if (countRows) selectAll = false;
+                    }),
+                  ),
+                  if (countRows)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(56, 0, 16, 8),
+                      child: TextFormField(
+                        contextMenuBuilder: _nodeInputContextMenu,
+                        key: const ValueKey<String>('select-count-rows-alias'),
+                        initialValue: countRowsAlias,
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          prefixIcon: Icon(Icons.label_outline_rounded),
+                          labelText: 'AS',
+                        ),
+                        onChanged: (alias) => countRowsAlias = alias.trim(),
+                      ),
+                    ),
+                ],
+                if (onDistinct != null)
+                  CheckboxListTile(
+                    key: const ValueKey<String>('select-distinct'),
+                    value: distinctRows,
+                    secondary: const Icon(Icons.filter_1_rounded),
+                    title: const Text('DISTINCT'),
+                    onChanged: (selected) =>
+                        setDialogState(() => distinctRows = selected == true),
+                  ),
+                if (buildExpression != null)
+                  ListTile(
+                    key: const ValueKey<String>('select-add-expression'),
+                    leading: const Icon(Icons.add_rounded),
+                    title: Text(
+                      localeCode == 'de'
+                          ? 'Ausdruck hinzufügen ƒ(x)'
+                          : 'Add expression ƒ(x)',
+                    ),
+                    onTap: () async {
+                      final built = await buildExpression();
+                      if (built == null || !context.mounted) return;
+                      setDialogState(() {
+                        selectAll = false;
+                        options.add(built);
+                        selectedColumns.add(built);
+                      });
+                    },
+                  ),
                 if (options.isNotEmpty) const Divider(height: 1),
                 for (final column in options)
                   Column(
@@ -11830,6 +12290,7 @@ class _NodeView extends ConsumerWidget {
                                   } else {
                                     selectedColumns.remove(column);
                                     aliases.remove(column);
+                                    aggregated.remove(column);
                                     dateTimeColumns.remove(column);
                                   }
                                 });
@@ -11859,30 +12320,55 @@ class _NodeView extends ConsumerWidget {
                                     aliases[column] = alias.trim(),
                               ),
                               const SizedBox(height: 4),
-                              CheckboxListTile(
-                                key: ValueKey<String>(
-                                  'select-column-datetime-$column',
-                                ),
-                                contentPadding: EdgeInsets.zero,
-                                controlAffinity:
-                                    ListTileControlAffinity.leading,
-                                value: dateTimeColumns.contains(column),
-                                title: Text("datetime($column, 'unixepoch')"),
-                                subtitle: Text(
-                                  localeCode == 'de'
-                                      ? 'Unix-Zeitstempel in Datum und Uhrzeit umwandeln'
-                                      : 'Convert a Unix timestamp to date and time',
-                                ),
-                                onChanged: (enabled) {
-                                  setDialogState(() {
-                                    if (enabled == true) {
-                                      dateTimeColumns.add(column);
+                              if (aggregates && columns.contains(column))
+                                DropdownButton<String>(
+                                  key: ValueKey<String>(
+                                    'select-column-aggregate-$column',
+                                  ),
+                                  isExpanded: true,
+                                  value: aggregated[column] ?? '',
+                                  items: [
+                                    for (final name in ['', ...examAggregates])
+                                      DropdownMenuItem(
+                                        value: name,
+                                        child: Text(name.isEmpty ? '—' : name),
+                                      ),
+                                  ],
+                                  onChanged: (name) => setDialogState(() {
+                                    if (name == null || name.isEmpty) {
+                                      aggregated.remove(column);
                                     } else {
+                                      aggregated[column] = name;
                                       dateTimeColumns.remove(column);
                                     }
-                                  });
-                                },
-                              ),
+                                  }),
+                                ),
+                              if (!aggregates || columns.contains(column))
+                                CheckboxListTile(
+                                  key: ValueKey<String>(
+                                    'select-column-datetime-$column',
+                                  ),
+                                  contentPadding: EdgeInsets.zero,
+                                  controlAffinity:
+                                      ListTileControlAffinity.leading,
+                                  value: dateTimeColumns.contains(column),
+                                  title: Text("datetime($column, 'unixepoch')"),
+                                  subtitle: Text(
+                                    localeCode == 'de'
+                                        ? 'Unix-Zeitstempel in Datum und Uhrzeit umwandeln'
+                                        : 'Convert a Unix timestamp to date and time',
+                                  ),
+                                  onChanged: (enabled) {
+                                    setDialogState(() {
+                                      if (enabled == true) {
+                                        aggregated.remove(column);
+                                        dateTimeColumns.add(column);
+                                      } else {
+                                        dateTimeColumns.remove(column);
+                                      }
+                                    });
+                                  },
+                                ),
                             ],
                           ),
                         ),
@@ -11902,22 +12388,37 @@ class _NodeView extends ConsumerWidget {
               child: Text(catalog.text('common.cancel')),
             ),
             FilledButton(
-              onPressed: selectAll || selectedColumns.isNotEmpty
-                  ? () => Navigator.of(context).pop(
-                      selectAll
-                          ? '*'
-                          : options
-                                .where(selectedColumns.contains)
-                                .map(
-                                  (column) => _projectionWithAlias(
+              onPressed: selectAll || selectedColumns.isNotEmpty || countRows
+                  ? () {
+                      onDistinct?.call(distinctRows);
+                      Navigator.of(context).pop(
+                        selectAll
+                            ? '*'
+                            : [
+                                // Exam answers cannot be retyped, so the order of
+                                // ticking decides the column order there.
+                                for (final column
+                                    in aggregates
+                                        ? selectedColumns
+                                        : options.where(
+                                            selectedColumns.contains,
+                                          ))
+                                  _projectionWithAlias(
                                     dateTimeColumns.contains(column)
                                         ? "datetime($column, 'unixepoch')"
-                                        : column,
+                                        : aggregated[column] == null
+                                        ? column
+                                        : '${aggregated[column]}($column)',
                                     aliases[column],
                                   ),
-                                )
-                                .join(', '),
-                    )
+                                if (countRows)
+                                  _projectionWithAlias(
+                                    'COUNT(*)',
+                                    countRowsAlias,
+                                  ),
+                              ].join(', '),
+                      );
+                    }
                   : null,
               child: Text(catalog.text('common.ok')),
             ),
@@ -12105,10 +12606,16 @@ class _NodeView extends ConsumerWidget {
                                                         MainAxisSize.min,
                                                     children: [
                                                       Text(
-                                                        _localizedOptionLabel(
-                                                          options[i],
-                                                          localeCode,
-                                                        ),
+                                                        options[i].startsWith(
+                                                              '@query:',
+                                                            )
+                                                            ? _queryLabel(
+                                                                options[i],
+                                                              )
+                                                            : _localizedOptionLabel(
+                                                                options[i],
+                                                                localeCode,
+                                                              ),
                                                         maxLines: 1,
                                                         overflow: TextOverflow
                                                             .ellipsis,
@@ -12165,36 +12672,39 @@ class _NodeView extends ConsumerWidget {
                           ],
                         ),
                       ),
-                      Divider(height: 1, color: workbenchColors.border),
-                      Padding(
-                        padding: const EdgeInsets.all(8),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: TextField(
-                                contextMenuBuilder: _nodeInputContextMenu,
-                                enableIMEPersonalizedLearning: exam == null,
-                                controller: textController,
-                                style: TextStyle(color: foreground),
-                                decoration: InputDecoration(
-                                  isDense: true,
-                                  hintText: catalog.text('editor.customValue'),
-                                  hintStyle: TextStyle(
-                                    color: workbenchColors.muted,
+                      if (exam == null) ...[
+                        Divider(height: 1, color: workbenchColors.border),
+                        Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  contextMenuBuilder: _nodeInputContextMenu,
+                                  controller: textController,
+                                  style: TextStyle(color: foreground),
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    hintText: catalog.text(
+                                      'editor.customValue',
+                                    ),
+                                    hintStyle: TextStyle(
+                                      color: workbenchColors.muted,
+                                    ),
+                                    border: const OutlineInputBorder(),
                                   ),
-                                  border: const OutlineInputBorder(),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 6),
-                            IconButton(
-                              onPressed: () =>
-                                  close(textController.text.trim()),
-                              icon: Icon(Icons.check, color: foreground),
-                            ),
-                          ],
+                              const SizedBox(width: 6),
+                              IconButton(
+                                onPressed: () =>
+                                    close(textController.text.trim()),
+                                icon: Icon(Icons.check, color: foreground),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),
@@ -12489,6 +12999,8 @@ class _NodeView extends ConsumerWidget {
       'NOT BETWEEN',
       'IS NULL',
       'IS NOT NULL',
+      'EXISTS',
+      'NOT EXISTS',
     };
     if (known.contains(normalized)) return normalized;
     if (normalized == '=>') return '>=';

@@ -264,7 +264,9 @@ bool canFollowInSqlChain(BlockType previous, BlockType next) {
         blockVisualKindForType(next) == BlockVisualKind.setOperator;
   }
   if (previous == BlockType.sqlGroupBy) {
-    return next == BlockType.sqlHaving ||
+    // A further GROUP BY or ORDER BY node extends the column list.
+    return next == BlockType.sqlGroupBy ||
+        next == BlockType.sqlHaving ||
         next == BlockType.sqlOrderBy ||
         next == BlockType.sqlLimit ||
         blockVisualKindForType(next) == BlockVisualKind.setOperator;
@@ -275,10 +277,12 @@ bool canFollowInSqlChain(BlockType previous, BlockType next) {
         blockVisualKindForType(next) == BlockVisualKind.setOperator;
   }
   if (previous == BlockType.sqlOrderBy) {
-    return next == BlockType.sqlLimit;
+    return next == BlockType.sqlOrderBy || next == BlockType.sqlLimit;
   }
   if (blockVisualKindForType(previous) == BlockVisualKind.setOperator) {
+    // The second query of UNION, INTERSECT or EXCEPT.
     return blockVisualKindForType(next) == BlockVisualKind.setOperator ||
+        next == BlockType.sqlSelect ||
         next == BlockType.sqlOrderBy ||
         next == BlockType.sqlLimit;
   }

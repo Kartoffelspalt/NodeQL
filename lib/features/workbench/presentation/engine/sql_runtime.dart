@@ -9,6 +9,7 @@ import 'package:nodeql/engine/learning/sql_exercise_evaluator.dart';
 import 'package:nodeql/features/tutorial/remote_workshop_sql.dart';
 import 'package:nodeql/features/tutorial/workshop_dataset.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_compiler.dart';
+import 'package:nodeql/features/workbench/presentation/engine/sql_file_access.dart';
 import 'package:path/path.dart' as p;
 import 'package:nodeql/core/platform/sqlite.dart';
 
@@ -174,7 +175,19 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
     return targetPath;
   }
 
-  Future<SqlExecutionResult> executeWithSnapshot(String sql) async {
+  Future<SqlExecutionResult> executeWithSnapshot(
+    String sql, {
+    bool allowOtherFiles = true,
+  }) async {
+    if (!allowOtherFiles && sqlAccessesOtherFiles(sql)) {
+      const message = 'ATTACH and VACUUM were not approved.';
+      state = state.copyWith(
+        lastSql: sql,
+        lastRows: const [],
+        lastMessage: message,
+      );
+      return const SqlExecutionResult(success: false, message: message);
+    }
     final generation = _sessionGeneration;
     final dbPath = state.dbPath;
     if (dbPath == null) {
@@ -211,7 +224,13 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
         snapshot = await _createSnapshot(dbPath);
       }
       final result = await runSqlTask(
-        () => _runQuery(dbPath, sql, _maxPreviewRows, readOnly: readOnly),
+        () => _runQuery(
+          dbPath,
+          sql,
+          _maxPreviewRows,
+          readOnly: readOnly,
+          allowOtherFiles: allowOtherFiles,
+        ),
       );
       if (!_isCurrentSession(generation)) {
         return const SqlExecutionResult(
@@ -299,6 +318,11 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
       return const SqlExecutionResult(success: false, message: message);
     }
     try {
+      if (sqlAccessesOtherFiles(sql)) {
+        throw const FormatException(
+          'Automatic previews cannot open other files.',
+        );
+      }
       final result = await runSqlTask(
         () => _runReadOnlyPreview(
           sql,
@@ -345,13 +369,18 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
 
   /// Runs a visual SQLite program. SQLite text is rendered only here, at the
   /// database adapter boundary, rather than being assembled by workspace UI.
-  Future<void> executeProgram(SqliteProgram program) async {
+  /// [allowOtherFiles] must only be set after the user approved the statements
+  /// that reach beyond the connected database.
+  Future<void> executeProgram(
+    SqliteProgram program, {
+    bool allowOtherFiles = false,
+  }) async {
     final rendered = const SqliteDialectRenderer().render(program);
     if (rendered.sql.trim().isEmpty) {
       state = state.copyWith(lastMessage: 'No executable SQLite operation.');
       return;
     }
-    await executeWithSnapshot(rendered.sql);
+    await executeWithSnapshot(rendered.sql, allowOtherFiles: allowOtherFiles);
   }
 
   /// Checks a visual query against a SQLite reference query without allowing
@@ -434,6 +463,7 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
     String sql,
     int maxRows, {
     bool readOnly = false,
+    bool allowOtherFiles = true,
   }) {
     final database = sqlite3.open(
       path,
@@ -441,6 +471,7 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
     );
     var statements = <CommonPreparedStatement>[];
     try {
+      if (!allowOtherFiles) forbidOtherFileChanges(database);
       // SQLite foreign-key enforcement is connection-local and disabled by
       // default. Every NodeQL execution uses a fresh worker connection, so it
       // must be enabled before preparing or running user statements.
@@ -488,6 +519,7 @@ class SqlRuntimeController extends StateNotifier<SqlRuntimeState> {
         : sqlite3.open(databasePath, mode: OpenMode.readOnly);
     var statements = <CommonPreparedStatement>[];
     try {
+      forbidOtherFileChanges(database);
       if (databasePath == null) {
         seedWorkshopDataset(database);
         database.execute('PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;');

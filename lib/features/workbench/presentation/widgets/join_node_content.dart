@@ -47,8 +47,11 @@ class JoinNodeContent extends StatelessWidget {
     required this.mode,
     required this.slotBuilder,
     this.onChooseKind,
+    this.showAlias = false,
     super.key,
   });
+
+  final bool showAlias;
 
   static const width = 360.0;
   static const height = 88.0;
@@ -76,7 +79,7 @@ class JoinNodeContent extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(26, 10, 12, 10),
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final tableWidth = constraints.maxWidth * .31;
+            final tableWidth = constraints.maxWidth * (showAlias ? .26 : .31);
             final columnWidth = (constraints.maxWidth - 46) / 2;
             return Column(
               children: [
@@ -99,6 +102,10 @@ class JoinNodeContent extends StatelessWidget {
                       ),
                       const SizedBox(width: 6),
                       slotBuilder('table', tableWidth),
+                      if (showAlias) ...[
+                        const SizedBox(width: 4),
+                        slotBuilder('table_alias', 52),
+                      ],
                       const SizedBox(width: 8),
                       Expanded(
                         child: Tooltip(

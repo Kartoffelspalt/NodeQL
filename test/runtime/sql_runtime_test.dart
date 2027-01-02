@@ -755,7 +755,7 @@ void main() {
       'table': 'archive.archived',
     });
     attach.next = attachedSelect;
-    await controller.executeProgram(program(attach));
+    await controller.executeProgram(program(attach), allowOtherFiles: true);
     expect(controller.state.lastRows.single['value'], 'stored');
 
     await controller.executeProgram(

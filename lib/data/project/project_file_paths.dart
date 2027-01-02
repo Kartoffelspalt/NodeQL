@@ -42,4 +42,23 @@ class ProjectFilePaths {
       paths.joinAll([paths.dirname(projectPath), ...segments]),
     );
   }
+
+  /// Whether a database named by a project file may be opened without asking.
+  /// Anything else could be a private file or a network share that the author
+  /// of the project wants NodeQL to touch.
+  static bool isTrustedDatabasePath(
+    String databasePath, {
+    String? projectPath,
+    String? appDatabaseDirectory,
+    Iterable<String> trustedPaths = const [],
+    p.Context? context,
+  }) {
+    final paths = context ?? p.context;
+    if (!paths.isAbsolute(databasePath)) return false;
+    return trustedPaths.any((known) => paths.equals(known, databasePath)) ||
+        (appDatabaseDirectory != null &&
+            paths.isWithin(appDatabaseDirectory, databasePath)) ||
+        (projectPath != null &&
+            paths.isWithin(paths.dirname(projectPath), databasePath));
+  }
 }

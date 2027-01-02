@@ -30,7 +30,13 @@ String encodeSqlResultRows(
   final tsv = format == SqlResultExportFormat.tsv;
   final separator = tsv ? '\t' : ',';
   final specialCharacters = tsv ? RegExp(r'[\r\n]+') : RegExp(r'[,"\r\n]');
-  String cell(String value) {
+  String cell(String raw) {
+    // Spreadsheets run cells starting with these characters as formulas.
+    // Plain numbers such as -5 stay numbers.
+    final value =
+        raw.startsWith(RegExp(r'[=+\-@\t\r]')) && num.tryParse(raw) == null
+        ? "'$raw"
+        : raw;
     if (tsv) {
       return value.replaceAll('\t', ' ').replaceAll(specialCharacters, ' ');
     }

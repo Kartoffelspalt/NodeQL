@@ -37,13 +37,33 @@ class ExamNodeWorkspace extends StatefulWidget {
 }
 
 class _ExamNodeWorkspaceState extends State<ExamNodeWorkspace> {
-  late final _providers = ProviderContainer(
+  late final ProviderContainer _providers = ProviderContainer(
     overrides: [
-      workspaceProvider.overrideWith(
-        (_) =>
-            WorkspaceController()
-              ..resetWithRoot(recordUndo: false, clearHistory: true),
-      ),
+      workspaceProvider.overrideWith((_) {
+        final controller = WorkspaceController()
+          ..resetWithRoot(recordUndo: false, clearHistory: true);
+        return controller
+          ..tabQueries = (() => examTabQueries(
+            _providers.read(workspaceTabsProvider.notifier).toProjectJson(),
+          ))
+          ..otherTabs = (() {
+            final tabs = _providers.read(workspaceTabsProvider);
+            return [
+              for (final tab in tabs.tabs)
+                if (tab.id != tabs.activeTabId) (tab.id, tab.name),
+            ];
+          })
+          ..inputGuard = (key, value) => examGuardInput(
+            key,
+            value,
+            examSchemas(
+              controller.allBlocks(),
+              widget.schemas,
+              controller.tabQueries!(),
+            ),
+            examSelectAliases(controller.allBlocks()),
+          );
+      }),
       sqlModeProvider.overrideWith(
         (_) =>
             SqlModeController.session(initialMode: SqlAbstractionMode.advanced),
@@ -101,12 +121,18 @@ class _ExamNodeWorkspaceState extends State<ExamNodeWorkspace> {
           .read(workspaceTabsProvider.notifier)
           .toProjectJson();
       final items = tabs['items'] as List<Map<String, dynamic>>;
+      final queries = examTabQueries(tabs);
       final answer = <String>[];
       var activeSql = '';
       for (final (index, item) in items.indexed) {
         final workspace = item['workspace'] as Map<String, dynamic>;
-        final roots = BlockNode.fromJsonList(
-          (workspace['roots'] as List).cast<Map<String, dynamic>>(),
+        final roots = examSafeRoots(
+          BlockNode.fromJsonList(
+            (workspace['roots'] as List).cast<Map<String, dynamic>>(),
+          ),
+          widget.schemas,
+          queries,
+          {'${item['id']}'},
         );
         final sql = const SqlCompiler().compileWorkspace(roots).sql.trim();
         if (item['id'] == tabs['activeTabId']) activeSql = sql;
@@ -215,30 +241,3 @@ Widget _nodeInputContextMenu(BuildContext context, EditableTextState editor) =>
     _ExamNodePolicy.maybeOf(context) == null
     ? AdaptiveTextSelectionToolbar.editableText(editableTextState: editor)
     : const SizedBox.shrink();
-
-const _examBlockTypes = <BlockType>{
-  BlockType.eventGreenFlag,
-  BlockType.sqlSelect,
-  BlockType.sqlFrom,
-  BlockType.sqlWhere,
-  BlockType.sqlAnd,
-  BlockType.sqlOr,
-  BlockType.sqlJoin,
-  BlockType.sqlGroupBy,
-  BlockType.sqlHaving,
-  BlockType.sqlOrderBy,
-  BlockType.sqlLimit,
-  BlockType.sqlCount,
-  BlockType.sqlSum,
-  BlockType.sqlAvg,
-  BlockType.sqlMin,
-  BlockType.sqlMax,
-  BlockType.sqlCase,
-  BlockType.sqlSubqueryIn,
-  BlockType.sqlUnion,
-  BlockType.sqlIntersect,
-  BlockType.sqlExcept,
-  BlockType.sqlWith,
-  BlockType.sqlValues,
-  BlockType.sqlText,
-};

@@ -809,6 +809,116 @@ void main() {
     expect(secondName.hitTestable(), findsOneWidget);
   });
 
+  for (final approve in [false, true]) {
+    testWidgets(
+      'a database outside the project needs approval (approve: $approve)',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1500, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final directory = Directory.systemTemp.createTempSync('nodeql-trust-');
+        addTearDown(() => directory.deleteSync(recursive: true));
+        Directory('${directory.path}/project').createSync();
+        Directory('${directory.path}/support').createSync();
+        final projectPath = '${directory.path}/project/foreign.nodeql';
+        final databasePath = '${directory.path}/private.sqlite';
+        sqlite3.open(databasePath)
+          ..execute('CREATE TABLE secrets (id INTEGER);')
+          ..close();
+        File(projectPath).writeAsStringSync(
+          jsonEncode({
+            'format': 'nodeql_project_v2',
+            'version': 2,
+            'workspace': {'roots': []},
+            'runtime': {'dbPath': databasePath},
+            'settings': {'autosaveEnabled': false},
+          }),
+        );
+        final registry = File('${directory.path}/support/nodeql_projects.json')
+          ..writeAsStringSync(
+            jsonEncode({
+              'activeProjectId': 'foreign',
+              'projects': [
+                {'id': 'foreign', 'name': 'Foreign', 'path': projectPath},
+              ],
+            }),
+          );
+        const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          pathProvider,
+          (_) async => '${directory.path}/support',
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(pathProvider, null),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            translationControllerProvider.overrideWith(
+              (_) => _ReadyTranslationController(),
+            ),
+            pluginPaletteProvider.overrideWith(
+              (_) => _ReadyPluginPaletteController(),
+            ),
+            onboardingLaunchProvider.overrideWith(
+              (_) => _SeenOnboardingLaunchController(),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        Future<void> pumpUntil(bool Function() done) async {
+          final deadline = Stopwatch()..start();
+          while (!done() && deadline.elapsed < const Duration(seconds: 5)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+            await tester.pump();
+          }
+          expect(done(), isTrue);
+        }
+
+        final confirm = find.byKey(const ValueKey('security-confirm'));
+        await tester.runAsync(() async {
+          await tester.pumpWidget(
+            UncontrolledProviderScope(
+              container: container,
+              child: const NodeQlApp(showUpdateChecks: false),
+            ),
+          );
+          await pumpUntil(() => confirm.evaluate().isNotEmpty);
+        });
+        await tester.pumpAndSettle();
+        // Nothing is connected while the question is open.
+        expect(container.read(sqlRuntimeProvider).dbPath, isNull);
+        await tester.runAsync(() async {
+          await tester.tap(
+            approve ? confirm : find.byKey(const ValueKey('security-cancel')),
+          );
+          await pumpUntil(
+            () => container
+                .read(openProjectsProvider)
+                .any((project) => project.id == 'foreign'),
+          );
+        });
+        if (approve) {
+          // The approval is remembered for the next start.
+          await tester.runAsync(
+            () => pumpUntil(
+              () => registry.readAsStringSync().contains('trustedDatabases'),
+            ),
+          );
+        }
+        await tester.pumpAndSettle();
+        expect(
+          container.read(sqlRuntimeProvider).dbPath,
+          approve ? databasePath : isNull,
+        );
+        // Declining must not remove the reference from the user's project.
+        expect(
+          container.read(openProjectsProvider).single.source,
+          contains(databasePath),
+        );
+      },
+    );
+  }
+
   testWidgets(
     'opens multiple project tabs and preserves unsaved work per project',
     (tester) async {
@@ -3156,7 +3266,10 @@ class _RecordingSqlRuntimeController extends SqlRuntimeController {
   final executedSql = <String>[];
 
   @override
-  Future<void> executeProgram(SqliteProgram program) async {
+  Future<void> executeProgram(
+    SqliteProgram program, {
+    bool allowOtherFiles = false,
+  }) async {
     executedSql.add(const SqliteDialectRenderer().render(program).sql);
   }
 }

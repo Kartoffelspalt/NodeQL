@@ -73,6 +73,10 @@ CODEX.md
 *.key
 key.properties
 
+# Exam supervision material: codes, keys and sample solutions
+examples/*/Aufsicht/
+*.secret
+
 # VSCode related
 .vscode/
 /tool/nodeql.code-workspace
