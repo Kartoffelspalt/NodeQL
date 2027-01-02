@@ -1,10 +1,27 @@
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tool/sync_dev_after_merge.sh"
+
+
+WORKFLOW = SCRIPT.parents[1] / ".github/workflows/dev-branch-cleanup.yml"
+
+
+class CleanupWorkflowTest(unittest.TestCase):
+    def test_every_referenced_step_exists(self):
+        text = WORKFLOW.read_text()
+        referenced = set(re.findall(r"steps\.([\w-]+)\.", text))
+        defined = set(re.findall(r"^\s+id: ([\w-]+)$", text, re.MULTILINE))
+        self.assertEqual(referenced - defined, set())
+
+
+    def test_trigger_is_allowed_on_public_repositories(self):
+        # GitHub refuses to start pull_request_target runs there by default.
+        self.assertNotIn("pull_request_target", WORKFLOW.read_text())
 
 
 class SyncDevAfterMergeTest(unittest.TestCase):
