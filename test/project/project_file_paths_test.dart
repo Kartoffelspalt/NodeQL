@@ -54,4 +54,33 @@ void main() {
       isNull,
     );
   });
+
+  test('only databases near the project or already known are trusted', () {
+    final posix = p.Context(style: p.Style.posix);
+    bool trusted(String database, {String? project}) =>
+        ProjectFilePaths.isTrustedDatabasePath(
+          database,
+          projectPath: project,
+          appDatabaseDirectory: '/support/nodeql_db',
+          trustedPaths: const ['/data/known.db'],
+          context: posix,
+        );
+
+    const project = '/home/u/Demo/demo.nodeql';
+    expect(trusted('/home/u/Demo/data/a.db', project: project), isTrue);
+    expect(trusted('/support/nodeql_db/a.db', project: project), isTrue);
+    expect(trusted('/data/known.db', project: project), isTrue);
+    expect(trusted('/home/u/private.db', project: project), isFalse);
+    expect(trusted('/home/u/Demo/../private.db', project: project), isFalse);
+    expect(trusted('a.db', project: project), isFalse);
+    expect(trusted('/home/u/private.db'), isFalse);
+    expect(
+      ProjectFilePaths.isTrustedDatabasePath(
+        r'\\server\share\a.db',
+        projectPath: r'C:\Demo\demo.nodeql',
+        context: p.Context(style: p.Style.windows),
+      ),
+      isFalse,
+    );
+  });
 }

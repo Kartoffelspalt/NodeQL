@@ -89,6 +89,9 @@ Additional screenshots and contribution guidance are available in
 - Local SQLite database access without a separate system CLI.
 - Graphical table creation in the database browser's Simple Mode and direct
   `CREATE TABLE` editing in Advanced Mode.
+- Open several projects at once in separate project tabs, including multiple
+  files from one Open dialog. Switch projects without losing unsaved queries;
+  each project keeps its own database and query tabs.
 - Versioned JSON project files, recent projects, per-project autosave, and
   guided upgrades of supported legacy project files with automatic backups.
 - Declarative Plugin SDK v2 with visual blocks, external data-source adapters,
@@ -178,6 +181,7 @@ an intentional local modification; commit or revert it as appropriate.
 - [Plugin SDK](docs/plugins/README.md)
 - [Translation guide](docs/localization/README.md)
 - [AI agent guide](docs/ai/README.md)
+- [Offline exam mode and school deployment](docs/EXAM_MODE.md)
 - [Release process](docs/RELEASING.md)
 - [Changelog](CHANGELOG.md)
 - [Trademark policy](TRADEMARKS.md)

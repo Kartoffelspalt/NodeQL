@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 
 import 'desktop_update_handoff.dart';
+import 'desktop_update_scripts.dart';
 import 'github_release_update_service.dart';
 
 class DesktopUpdateInstaller {
@@ -67,12 +68,11 @@ class DesktopUpdateInstaller {
       }
 
       final windows = Platform.isWindows;
-      final helper = File(
-        path.join(directory.path, windows ? 'install.ps1' : 'install.sh'),
-      );
-      await helper.writeAsString(windows ? _windowsHelper : _unixHelper);
+      final hex = '$digest';
       final arguments = [pid.toString(), target, installer.path];
       if (windows) {
+        final helper = File(path.join(directory.path, 'install.ps1'));
+        await helper.writeAsString(windowsUpdateHelper);
         await File(
           path.join(directory.path, 'update.json'),
         ).writeAsString(jsonEncode(arguments));
@@ -89,13 +89,19 @@ class DesktopUpdateInstaller {
             'Hidden',
             '-File',
             helper.path,
+            hex,
           ],
           mode: ProcessStartMode.detached,
         );
       } else {
+        // Passed as a string: a script file could be edited while it waits.
         await Process.start('/bin/sh', [
-          helper.path,
+          '-c',
+          unixUpdateHelper,
+          'nodeql-update',
           ...arguments,
+          hex,
+          linuxRootInstallScript(),
         ], mode: ProcessStartMode.detached);
       }
       handedOff = true;
@@ -111,57 +117,3 @@ class DesktopUpdateInstaller {
     }
   }
 }
-
-const _windowsHelper = r'''
-$ErrorActionPreference = 'Stop'
-$parent, $target, $installer = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'update.json') | ConvertFrom-Json
-try {
-  $process = Get-Process -Id ([int]$parent) -ErrorAction SilentlyContinue
-  $cancel = Join-Path $PSScriptRoot 'cancel'
-  [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot 'ready'), '')
-  if ($process) {
-    for ($attempt = 0; !$process.WaitForExit(1000); $attempt++) {
-      if ($attempt -ge 59 -or (Test-Path -LiteralPath $cancel)) { return }
-    }
-  }
-  if (Test-Path -LiteralPath $cancel) { return }
-  try {
-    $setup = Start-Process -FilePath $installer -Verb RunAs -PassThru -Wait -ArgumentList @(
-      '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NORESTARTAPPLICATIONS',
-      '/RESTARTEXITCODE=3010', ('/DIR="' + $target + '"')
-    )
-    if ($setup.ExitCode -ne 0) { throw "Installer exit code: $($setup.ExitCode)" }
-  } catch {
-    Add-Type -AssemblyName System.Windows.Forms
-    [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'NodeQL update')
-  }
-  Start-Process -FilePath (Join-Path $target 'nodeql.exe') -WorkingDirectory $target
-} finally {
-  Remove-Item -LiteralPath $PSScriptRoot -Recurse -Force -ErrorAction SilentlyContinue
-}
-''';
-
-const _unixHelper = r'''
-parent=$1
-target=$2
-installer=$3
-work=${installer%/*}
-trap '/bin/rm -rf "$work"' EXIT
-
-attempt=0
-while kill -0 "$parent" 2>/dev/null; do
-  [ "$attempt" -lt 60 ] && [ ! -e "$work/cancel" ] || exit 0
-  attempt=$((attempt + 1))
-  sleep 1
-done
-[ ! -e "$work/cancel" ] || exit 0
-
-if ! /usr/bin/pkexec /usr/bin/dpkg --install "$installer"; then
-  if command -v zenity >/dev/null; then
-    zenity --error --title=NodeQL --text='The update could not be installed.'
-  elif command -v kdialog >/dev/null; then
-    kdialog --title NodeQL --error 'The update could not be installed.'
-  fi
-fi
-"$target" </dev/null >/dev/null 2>&1 &
-''';

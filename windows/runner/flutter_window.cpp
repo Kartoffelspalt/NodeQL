@@ -66,6 +66,27 @@ bool FlutterWindow::OnCreate() {
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
+        if (call.method_name() == "activateExam") {
+          SetMenu(GetHandle(), nullptr);
+          DrawMenuBar(GetHandle());
+          SetWindowDisplayAffinity(GetHandle(), WDA_EXCLUDEFROMCAPTURE);
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (call.method_name() == "leaveExam") {
+          SetWindowDisplayAffinity(GetHandle(), WDA_NONE);
+          SetMenu(GetHandle(), menu_bar_);
+          DrawMenuBar(GetHandle());
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (call.method_name() == "examBatteryCritical") {
+          SYSTEM_POWER_STATUS power{};
+          const bool critical = GetSystemPowerStatus(&power) &&
+              power.ACLineStatus == 0 && power.BatteryLifePercent <= 5;
+          result->Success(flutter::EncodableValue(critical));
+          return;
+        }
         if (call.method_name() == "setRecentProjects") {
           HandleSetRecentProjects(call, std::move(result));
           return;

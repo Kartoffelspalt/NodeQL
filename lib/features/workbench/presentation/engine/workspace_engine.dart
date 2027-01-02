@@ -302,7 +302,23 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
     return Offset(120, 120 + (rootCount * 72));
   }
 
+  /// Restricts editor input, for example during an exam. Returns the value to
+  /// store, or null to reject it.
+  String? Function(String key, String value)? inputGuard;
+
+  /// The nodes of all tabs, and the names of the tabs other than the current
+  /// one. Set where tabs can be used as subqueries.
+  Map<String, List<BlockNode>> Function()? tabQueries;
+  List<(String id, String name)> Function()? otherTabs;
+
+  dynamic _guardedInput(String key, dynamic value) {
+    final guard = inputGuard;
+    return guard == null || value is! String ? value : guard(key, value);
+  }
+
   void updateInput(BlockNode node, String key, dynamic value) {
+    value = _guardedInput(key, value);
+    if (value == null) return;
     _pushUndoSnapshot();
     node.inputs[key] = value;
     if (node.type == BlockType.sqlOrderBy) {
@@ -370,6 +386,8 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
     dynamic value, {
     Set<String> alsoEdited = const {},
   }) {
+    value = _guardedInput(reporterKey, value);
+    if (value == null) return;
     _pushUndoSnapshot();
     reporter.inputs[reporterKey] = value;
     setReporterForInput(node, key, reporter);
@@ -446,6 +464,8 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
     String nestedInputKey,
     dynamic value,
   ) {
+    value = _guardedInput(nestedInputKey, value);
+    if (value == null) return;
     _pushUndoSnapshot();
     nested.inputs[nestedInputKey] = value;
     setReporterForInput(reporter, nestedKey, nested);
@@ -1434,7 +1454,8 @@ class WorkspaceController extends StateNotifier<WorkspaceState> {
           motionType: BlockType.sqlOrderBy,
           inputs: <String, dynamic>{
             'column': 'id',
-            'order': 'DESC',
+            // SQL sorts ascending unless told otherwise.
+            'order': inputGuard == null ? 'DESC' : 'ASC',
             'expr': 'id DESC',
           },
         );

@@ -1,10 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/gestures.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:nodeql/features/workbench/presentation/engine/open_projects.dart';
+import 'package:nodeql/features/workbench/presentation/widgets/project_tabs_bar.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
@@ -34,6 +39,143 @@ import 'package:nodeql/localization/translation_controller.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 void main() {
+  testWidgets('school workbench opens exam mode from its toolbar', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1500, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.createTempSync('nodeql-school-ui-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      pathProvider,
+      (_) async => directory.path,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(pathProvider, null));
+
+    final opened = Completer<void>();
+    final entry = find.byKey(const ValueKey('open-exam-mode'));
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            translationControllerProvider.overrideWith(
+              (_) => _ReadyTranslationController(),
+            ),
+            pluginPaletteProvider.overrideWith(
+              (_) => _ReadyPluginPaletteController(),
+            ),
+            onboardingLaunchProvider.overrideWith(
+              (_) => _SeenOnboardingLaunchController(),
+            ),
+          ],
+          child: NodeQlApp(
+            showUpdateChecks: false,
+            onOpenExam: () async => opened.complete(),
+          ),
+        ),
+      );
+      final deadline = Stopwatch()..start();
+      while (tester.widget<IconButton>(entry).onPressed == null &&
+          deadline.elapsed < const Duration(seconds: 3)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
+      expect(tester.widget<IconButton>(entry).onPressed, isNotNull);
+      await tester.tap(entry);
+      deadline.reset();
+      while (!opened.isCompleted &&
+          deadline.elapsed < const Duration(seconds: 3)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
+    });
+    expect(opened.isCompleted, isTrue);
+  });
+
+  testWidgets('Simple mode shows an invalid sort on the Sort node', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1600, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.createTempSync('nodeql-sort-error-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final databasePath = '${directory.path}/sort.sqlite';
+    final database = sqlite3.open(databasePath);
+    database.execute('CREATE TABLE customers (name TEXT);');
+    database.close();
+    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      pathProvider,
+      (_) async => directory.path,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(pathProvider, null));
+    final container = ProviderContainer(
+      overrides: [
+        translationControllerProvider.overrideWith(
+          (_) => _ReadyTranslationController(),
+        ),
+        pluginPaletteProvider.overrideWith(
+          (_) => _ReadyPluginPaletteController(),
+        ),
+        onboardingLaunchProvider.overrideWith(
+          (_) => _SeenOnboardingLaunchController(),
+        ),
+        sqlModeProvider.overrideWith((_) => SqlModeController.session()),
+      ],
+    );
+    addTearDown(container.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(container: container, child: const NodeQlApp()),
+    );
+    await tester.pumpAndSettle();
+
+    final root = EventBlock(id: 'run-sort', position: const Offset(80, 60))
+      ..next =
+          (OperatorBlock(
+              id: 'select-customers',
+              position: const Offset(80, 110),
+              operatorType: BlockType.sqlSelect,
+              inputs: {'table': 'customers', 'columns': 'name', 'limit': '5'},
+            )
+            ..next = MotionBlock(
+              id: 'invalid-sort',
+              position: const Offset(80, 190),
+              motionType: BlockType.sqlOrderBy,
+              inputs: {'column': '2'},
+            ));
+    final tabs = container.read(workspaceTabsProvider.notifier);
+    tabs.addImportedWorkspace([root], name: 'Customer sort');
+    tabs.setExecutionMode(WorkspaceExecutionMode.activeTab);
+    final query = const SqlCompiler().compileWorkspace(tabs.executionRoots());
+    final runtime = container.read(sqlRuntimeProvider.notifier);
+
+    Finder badgeFor(String id) => find.descendant(
+      of: find.byKey(ValueKey(id)),
+      matching: find.byIcon(Icons.error_outline_rounded),
+    );
+
+    await tester.runAsync(() async {
+      await runtime.attachDatabasePath(databasePath);
+      final result = await runtime.executeReadOnlyPreview(query.sql);
+      expect(result.message, contains('ORDER BY term out of range'));
+    });
+    await tester.pump();
+    expect(badgeFor('invalid-sort'), findsOneWidget);
+    expect(badgeFor('select-customers'), findsNothing);
+
+    await tester.runAsync(() => runtime.executeProgram(query.program));
+    await tester.pump();
+    expect(
+      container.read(sqlRuntimeProvider).lastMessage,
+      startsWith('Rolled back:'),
+    );
+    expect(badgeFor('invalid-sort'), findsOneWidget);
+    expect(badgeFor('select-customers'), findsNothing);
+  });
+
   testWidgets('official workshops preserve nodes, resume and repeat', (
     tester,
   ) async {
@@ -548,6 +690,729 @@ void main() {
       ),
       isEmpty,
     );
+  });
+
+  testWidgets('the active project stays visible in the top bar', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(960, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.createTempSync('nodeql-menu-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final firstPath = '${directory.path}/first.nodeql';
+    final secondPath = '${directory.path}/second.nodeql';
+    final project = jsonEncode({
+      'format': 'nodeql_project_v2',
+      'version': 2,
+      'workspace': {'roots': []},
+      'settings': {'autosaveEnabled': false},
+    });
+    File(firstPath).writeAsStringSync(project);
+    File(secondPath).writeAsStringSync(project);
+    File('${directory.path}/nodeql_projects.json').writeAsStringSync(
+      jsonEncode({
+        'activeProjectId': 'first',
+        'projects': [
+          {'id': 'first', 'name': 'Vertrieb & Umsatz_2026', 'path': firstPath},
+          {'id': 'second', 'name': 'Inventur Süd', 'path': secondPath},
+        ],
+      }),
+    );
+
+    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+    const menu = MethodChannel('nodeql/menu');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    late Completer<MethodCall> menuUpdate;
+    messenger.setMockMethodCallHandler(
+      pathProvider,
+      (_) async => directory.path,
+    );
+    messenger.setMockMethodCallHandler(menu, (call) async {
+      if (!menuUpdate.isCompleted) menuUpdate.complete(call);
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(pathProvider, null);
+      messenger.setMockMethodCallHandler(menu, null);
+    });
+
+    await tester.runAsync(() async {
+      menuUpdate = Completer<MethodCall>();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            translationControllerProvider.overrideWith(
+              (_) => _ReadyTranslationController(),
+            ),
+            pluginPaletteProvider.overrideWith(
+              (_) => _ReadyPluginPaletteController(),
+            ),
+            onboardingLaunchProvider.overrideWith(
+              (_) => _SeenOnboardingLaunchController(),
+            ),
+          ],
+          child: const NodeQlApp(),
+        ),
+      );
+      await menuUpdate.future.timeout(const Duration(seconds: 5));
+    });
+    await tester.pumpAndSettle();
+    final firstName = find.text('Vertrieb & Umsatz_2026').first;
+    expect(firstName.hitTestable(), findsOneWidget);
+    final initialPosition = tester.getTopLeft(firstName);
+    expect(initialPosition.dy, lessThan(68));
+
+    final toolbarScroll = find.ancestor(
+      of: find.byKey(const ValueKey<String>('run-sqlite')),
+      matching: find.byType(SingleChildScrollView),
+    );
+    await tester.drag(toolbarScroll, const Offset(-300, 0));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: toolbarScroll,
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position
+          .pixels,
+      greaterThan(0),
+    );
+    expect(firstName.hitTestable(), findsOneWidget);
+    expect(tester.getTopLeft(firstName), initialPosition);
+
+    await tester.runAsync(() async {
+      menuUpdate = Completer<MethodCall>();
+      await messenger
+          .handlePlatformMessage(
+            menu.name,
+            menu.codec.encodeMethodCall(
+              const MethodCall('recentProject', {'id': 'second'}),
+            ),
+            null,
+          )
+          .timeout(const Duration(seconds: 5));
+      await menuUpdate.future.timeout(const Duration(seconds: 5));
+    });
+    await tester.pumpAndSettle();
+    final secondName = find.text('Inventur Süd');
+    expect(find.byKey(const ValueKey('project-tab-first')), findsOneWidget);
+    expect(secondName.hitTestable(), findsNWidgets(2));
+
+    await tester.binding.setSurfaceSize(const Size(1600, 1000));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('open-workshop')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('workshop-mode-exit')), findsOneWidget);
+    expect(secondName.hitTestable(), findsOneWidget);
+  });
+
+  for (final approve in [false, true]) {
+    testWidgets(
+      'a database outside the project needs approval (approve: $approve)',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1500, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final directory = Directory.systemTemp.createTempSync('nodeql-trust-');
+        addTearDown(() => directory.deleteSync(recursive: true));
+        Directory('${directory.path}/project').createSync();
+        Directory('${directory.path}/support').createSync();
+        final projectPath = '${directory.path}/project/foreign.nodeql';
+        final databasePath = '${directory.path}/private.sqlite';
+        sqlite3.open(databasePath)
+          ..execute('CREATE TABLE secrets (id INTEGER);')
+          ..close();
+        File(projectPath).writeAsStringSync(
+          jsonEncode({
+            'format': 'nodeql_project_v2',
+            'version': 2,
+            'workspace': {'roots': []},
+            'runtime': {'dbPath': databasePath},
+            'settings': {'autosaveEnabled': false},
+          }),
+        );
+        final registry = File('${directory.path}/support/nodeql_projects.json')
+          ..writeAsStringSync(
+            jsonEncode({
+              'activeProjectId': 'foreign',
+              'projects': [
+                {'id': 'foreign', 'name': 'Foreign', 'path': projectPath},
+              ],
+            }),
+          );
+        const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          pathProvider,
+          (_) async => '${directory.path}/support',
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(pathProvider, null),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            translationControllerProvider.overrideWith(
+              (_) => _ReadyTranslationController(),
+            ),
+            pluginPaletteProvider.overrideWith(
+              (_) => _ReadyPluginPaletteController(),
+            ),
+            onboardingLaunchProvider.overrideWith(
+              (_) => _SeenOnboardingLaunchController(),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        Future<void> pumpUntil(bool Function() done) async {
+          final deadline = Stopwatch()..start();
+          while (!done() && deadline.elapsed < const Duration(seconds: 5)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+            await tester.pump();
+          }
+          expect(done(), isTrue);
+        }
+
+        final confirm = find.byKey(const ValueKey('security-confirm'));
+        await tester.runAsync(() async {
+          await tester.pumpWidget(
+            UncontrolledProviderScope(
+              container: container,
+              child: const NodeQlApp(showUpdateChecks: false),
+            ),
+          );
+          await pumpUntil(() => confirm.evaluate().isNotEmpty);
+        });
+        await tester.pumpAndSettle();
+        // Nothing is connected while the question is open.
+        expect(container.read(sqlRuntimeProvider).dbPath, isNull);
+        await tester.runAsync(() async {
+          await tester.tap(
+            approve ? confirm : find.byKey(const ValueKey('security-cancel')),
+          );
+          await pumpUntil(
+            () => container
+                .read(openProjectsProvider)
+                .any((project) => project.id == 'foreign'),
+          );
+        });
+        if (approve) {
+          // The approval is remembered for the next start.
+          await tester.runAsync(
+            () => pumpUntil(
+              () => registry.readAsStringSync().contains('trustedDatabases'),
+            ),
+          );
+        }
+        await tester.pumpAndSettle();
+        expect(
+          container.read(sqlRuntimeProvider).dbPath,
+          approve ? databasePath : isNull,
+        );
+        // Declining must not remove the reference from the user's project.
+        expect(
+          container.read(openProjectsProvider).single.source,
+          contains(databasePath),
+        );
+      },
+    );
+  }
+
+  testWidgets(
+    'opens multiple project tabs and preserves unsaved work per project',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1500, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final directory = Directory.systemTemp.createTempSync(
+        'nodeql-project-tabs-',
+      );
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final firstPath = '${directory.path}/first.nodeql';
+      final secondPath = '${directory.path}/second.nodeql';
+      final thirdPath = '${directory.path}/third.nodeql';
+      final firstDb = '${directory.path}/first.sqlite';
+      final secondDb = '${directory.path}/second.sqlite';
+      for (final (path, table) in [
+        (firstDb, 'customers'),
+        (secondDb, 'products'),
+      ]) {
+        final db = sqlite3.open(path);
+        db.execute('CREATE TABLE $table (id INTEGER);');
+        db.close();
+      }
+      String project(String? dbPath) => jsonEncode({
+        'format': 'nodeql_project_v2',
+        'version': 2,
+        'workspace': {'roots': []},
+        'runtime': {'dbPath': dbPath},
+        'settings': {'autosaveEnabled': false},
+      });
+      File(firstPath).writeAsStringSync(project(firstDb));
+      File(secondPath).writeAsStringSync(project(secondDb));
+      final originalThird = project(null);
+      File(thirdPath).writeAsStringSync(originalThird);
+      File('${directory.path}/nodeql_projects.json').writeAsStringSync(
+        jsonEncode({
+          'activeProjectId': 'first',
+          'projects': [
+            {'id': 'first', 'name': 'First', 'path': firstPath},
+          ],
+        }),
+      );
+      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+      const menu = MethodChannel('nodeql/menu');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final initialized = Completer<void>();
+      messenger.setMockMethodCallHandler(
+        pathProvider,
+        (_) async => directory.path,
+      );
+      messenger.setMockMethodCallHandler(menu, (_) async {
+        if (!initialized.isCompleted) initialized.complete();
+        return null;
+      });
+      var selectedPaths = [
+        secondPath,
+        '${directory.path}/missing.nodeql',
+        thirdPath,
+        secondPath,
+      ];
+      final previousPicker = FilePickerPlatform.instance;
+      final picker = _ProjectFilePicker(() => selectedPaths);
+      FilePickerPlatform.instance = picker;
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(pathProvider, null);
+        messenger.setMockMethodCallHandler(menu, null);
+      });
+      final container = ProviderContainer(
+        overrides: [
+          translationControllerProvider.overrideWith(
+            (_) => _ReadyTranslationController(),
+          ),
+          pluginPaletteProvider.overrideWith(
+            (_) => _ReadyPluginPaletteController(),
+          ),
+          onboardingLaunchProvider.overrideWith(
+            (_) => _SeenOnboardingLaunchController(),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      Future<void> runAction(Future<void> Function() action) async {
+        await tester.runAsync(() async {
+          await action().timeout(const Duration(seconds: 5));
+          final deadline = Stopwatch()..start();
+          do {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+            await tester.pump();
+            if (tester
+                    .widget<IconButton>(
+                      find.byKey(const ValueKey('open-projects')),
+                    )
+                    .onPressed !=
+                null) {
+              return;
+            }
+          } while (deadline.elapsed < const Duration(seconds: 5));
+          fail('Project action did not finish.');
+        });
+        await tester.pumpAndSettle();
+      }
+
+      await runAction(() async {
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const NodeQlApp(showUpdateChecks: false),
+          ),
+        );
+      });
+      expect(container.read(sqlRuntimeProvider).dbPath, firstDb);
+      final tabs = container.read(workspaceTabsProvider.notifier);
+      tabs.renameTab(
+        container.read(workspaceTabsProvider).activeTabId,
+        'Unsaved first query',
+      );
+      await tester.pumpAndSettle();
+      await runAction(() async {
+        await tester.tap(find.byKey(const ValueKey('open-projects')));
+        while (container.read(openProjectsProvider).length < 3) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+      });
+      expect(picker.calls, 1);
+      expect(container.read(openProjectsProvider).length, 3);
+      // The duplicate selection is ignored, so the final unique file stays active.
+      final third = container
+          .read(openProjectsProvider.notifier)
+          .findByPath(thirdPath)!;
+      final second = container
+          .read(openProjectsProvider.notifier)
+          .findByPath(secondPath)!;
+      // third.nodeql was the last unique file opened and has no database.
+      expect(container.read(sqlRuntimeProvider).dbPath, isNull);
+      tabs.renameTab(
+        container.read(workspaceTabsProvider).activeTabId,
+        'Unsaved third query',
+      );
+      tabs.addTab(name: 'Third extra query');
+      tabs.setExecutionMode(WorkspaceExecutionMode.activeTab);
+      await tester.pumpAndSettle();
+      await runAction(() async {
+        await tester.tap(find.byKey(ValueKey('project-tab-${second.id}')));
+        while (container.read(sqlRuntimeProvider).dbPath != secondDb) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+      });
+      expect(
+        container.read(sqlRuntimeProvider).schemas.single.name,
+        'products',
+      );
+      expect(container.read(workspaceTabsProvider).tabs.length, 1);
+      await runAction(() async {
+        await tester.tap(find.byKey(const ValueKey('project-tab-first')));
+        while (container.read(sqlRuntimeProvider).dbPath != firstDb) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+      });
+      expect(
+        container.read(workspaceTabsProvider).activeTab.name,
+        'Unsaved first query',
+      );
+      expect(
+        container.read(sqlRuntimeProvider).schemas.single.name,
+        'customers',
+      );
+      // Opening an existing file selects its in-memory work instead of reloading it.
+      selectedPaths = [thirdPath];
+      await runAction(() async {
+        await tester.tap(find.byKey(const ValueKey('open-projects')));
+        while (container.read(workspaceTabsProvider).tabs.length != 2) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+      });
+      expect(container.read(openProjectsProvider).length, 3);
+      expect(
+        container.read(workspaceTabsProvider).executionMode,
+        WorkspaceExecutionMode.activeTab,
+      );
+      expect(
+        container.read(workspaceTabsProvider).tabs.first.name,
+        'Unsaved third query',
+      );
+      expect(File(thirdPath).readAsStringSync(), originalThird);
+      await tester.tap(find.byKey(ValueKey('close-project-${third.id}')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(container.read(openProjectsProvider).length, 3);
+      await tester.tap(find.byKey(ValueKey('close-project-${third.id}')));
+      await tester.pumpAndSettle();
+      await runAction(() async {
+        await tester.tap(find.text('Save and close'));
+        while (container.read(openProjectsProvider).length != 2) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+      });
+      expect(container.read(sqlRuntimeProvider).dbPath, secondDb);
+      final saved = jsonDecode(File(thirdPath).readAsStringSync()) as Map;
+      expect((saved['tabs']['items'] as List).length, 2);
+      expect(saved['tabs']['executionMode'], 'activeTab');
+      expect(File(firstPath).readAsStringSync(), project(firstDb));
+      // The strip stays usable on narrow windows.
+      await tester.binding.setSurfaceSize(const Size(960, 800));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('open-projects')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+      final projects = container.read(openProjectsProvider);
+      for (final direction in TextDirection.values) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Directionality(
+              textDirection: direction,
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  width: 260,
+                  child: ProjectTabsBar(
+                    projects: projects,
+                    activeProjectId: second.id,
+                    catalog: container
+                        .read(translationControllerProvider)
+                        .catalog,
+                    enabled: true,
+                    onSelect: (_) {},
+                    onClose: (_) {},
+                    onOpen: () {},
+                    onNew: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('open-projects')).hitTestable(),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  group('project session', () {
+    late Directory directory;
+    late String firstPath;
+    late String secondPath;
+
+    String source(String tabName) => jsonEncode({
+      'format': 'nodeql_project_v2',
+      'version': 2,
+      'workspace': {'roots': []},
+      'tabs': {
+        'activeTabId': 'query_1',
+        'items': [
+          {
+            'id': 'query_1',
+            'name': tabName,
+            'workspace': {'roots': []},
+          },
+        ],
+      },
+      'runtime': {'dbPath': null},
+    });
+
+    void setUpProjects() {
+      directory = Directory.systemTemp.createTempSync('nodeql-session-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      firstPath = '${directory.path}/first.nodeql';
+      secondPath = '${directory.path}/second.nodeql';
+      File(firstPath).writeAsStringSync(source('First query'));
+      File(secondPath).writeAsStringSync(source('Second query'));
+      File('${directory.path}/nodeql_projects.json').writeAsStringSync(
+        jsonEncode({
+          'activeProjectId': 'first',
+          'projects': [
+            {'id': 'first', 'name': 'First', 'path': firstPath},
+          ],
+        }),
+      );
+    }
+
+    /// Runs [action] with real file I/O and waits out the autosave debounce.
+    Future<void> act(
+      WidgetTester tester, [
+      Future<void> Function()? action,
+    ]) async {
+      await tester.runAsync(() async {
+        await action?.call();
+        for (var i = 0; i < 14; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+      });
+      await tester.pumpAndSettle();
+    }
+
+    Future<ProviderContainer> start(WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(1500, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+      const menu = MethodChannel('nodeql/menu');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        pathProvider,
+        (_) async => directory.path,
+      );
+      messenger.setMockMethodCallHandler(menu, (_) async => null);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(pathProvider, null);
+        messenger.setMockMethodCallHandler(menu, null);
+      });
+      final previousPicker = FilePickerPlatform.instance;
+      FilePickerPlatform.instance = _ProjectFilePicker(() => [secondPath]);
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      final container = ProviderContainer(
+        overrides: [
+          translationControllerProvider.overrideWith(
+            (_) => _ReadyTranslationController(),
+          ),
+          pluginPaletteProvider.overrideWith(
+            (_) => _ReadyPluginPaletteController(),
+          ),
+          onboardingLaunchProvider.overrideWith(
+            (_) => _SeenOnboardingLaunchController(),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      await act(
+        tester,
+        () => tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const NodeQlApp(showUpdateChecks: false),
+          ),
+        ),
+      );
+      return container;
+    }
+
+    Future<void> shutDown(WidgetTester tester) async {
+      await act(tester, () => tester.pumpWidget(const SizedBox.shrink()));
+    }
+
+    Future<void> openSecond(WidgetTester tester) async {
+      await act(
+        tester,
+        () => tester.tap(find.byKey(const ValueKey('open-projects'))),
+      );
+    }
+
+    Future<void> rename(
+      WidgetTester tester,
+      ProviderContainer container,
+      String name,
+    ) async {
+      await act(tester, () async {
+        container
+            .read(workspaceTabsProvider.notifier)
+            .renameTab(container.read(workspaceTabsProvider).activeTabId, name);
+      });
+    }
+
+    String activeTabName(ProviderContainer container) =>
+        container.read(workspaceTabsProvider).activeTab.name;
+
+    Future<AppExitResponse> requestExit(
+      WidgetTester tester, {
+      String? answer,
+    }) async {
+      late Future<AppExitResponse> response;
+      await act(tester, () async {
+        response = tester.binding.handleRequestAppExit();
+      });
+      if (answer != null) {
+        await act(tester, () => tester.tap(find.text(answer)));
+      }
+      return response;
+    }
+
+    Finder marker(String id) => find.byKey(ValueKey('dirty-project-$id'));
+
+    testWidgets('marks unsaved projects until they are saved', (tester) async {
+      setUpProjects();
+      final container = await start(tester);
+      expect(marker('first'), findsNothing);
+
+      await rename(tester, container, 'Edited');
+      expect(marker('first'), findsOneWidget);
+
+      await act(tester, () async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      });
+      expect(marker('first'), findsNothing);
+      expect(File(firstPath).readAsStringSync(), contains('Edited'));
+      await shutDown(tester);
+    });
+
+    testWidgets('restores all tabs and unsaved work after a restart', (
+      tester,
+    ) async {
+      setUpProjects();
+      final container = await start(tester);
+      await rename(tester, container, 'Unsaved first');
+      await openSecond(tester);
+      await shutDown(tester);
+
+      final restarted = await start(tester);
+      expect(restarted.read(openProjectsProvider).map((p) => p.name), [
+        'First',
+        'second',
+      ]);
+      expect(activeTabName(restarted), 'Second query');
+      expect(marker('first'), findsOneWidget);
+      await act(
+        tester,
+        () => tester.tap(find.byKey(const ValueKey('project-tab-first'))),
+      );
+      expect(activeTabName(restarted), 'Unsaved first');
+      expect(File(firstPath).readAsStringSync(), source('First query'));
+      await shutDown(tester);
+    });
+
+    testWidgets('quits without asking when everything is saved', (
+      tester,
+    ) async {
+      setUpProjects();
+      await start(tester);
+      expect(await requestExit(tester), AppExitResponse.exit);
+      expect(find.byType(AlertDialog), findsNothing);
+      await shutDown(tester);
+    });
+
+    testWidgets('cancelling the quit dialog keeps the app open', (
+      tester,
+    ) async {
+      setUpProjects();
+      final container = await start(tester);
+      await rename(tester, container, 'Edited');
+      expect(
+        await requestExit(tester, answer: 'Cancel'),
+        AppExitResponse.cancel,
+      );
+      expect(marker('first'), findsOneWidget);
+      expect(File(firstPath).readAsStringSync(), source('First query'));
+      await shutDown(tester);
+    });
+
+    testWidgets('save all writes every unsaved project before quitting', (
+      tester,
+    ) async {
+      setUpProjects();
+      final container = await start(tester);
+      await rename(tester, container, 'Edited first');
+      await openSecond(tester);
+      await rename(tester, container, 'Edited second');
+
+      expect(
+        await requestExit(tester, answer: 'Save all'),
+        AppExitResponse.exit,
+      );
+      expect(File(firstPath).readAsStringSync(), contains('Edited first'));
+      expect(File(secondPath).readAsStringSync(), contains('Edited second'));
+      await shutDown(tester);
+    });
+
+    testWidgets('quitting without saving drops the changes', (tester) async {
+      setUpProjects();
+      final container = await start(tester);
+      await rename(tester, container, 'Edited');
+      expect(
+        await requestExit(tester, answer: 'Quit without saving'),
+        AppExitResponse.exit,
+      );
+      await shutDown(tester);
+
+      final restarted = await start(tester);
+      expect(activeTabName(restarted), 'First query');
+      expect(marker('first'), findsNothing);
+      await shutDown(tester);
+    });
   });
 
   testWidgets('renders localized workspace shell', (tester) async {
@@ -1776,6 +2641,16 @@ void main() {
       await choose('table', 'orders');
       await choose('left_column', 'c.id');
       await choose('right_column', 'orders.customer_id');
+      for (final (key, label) in [
+        ('left_column', 'c.id'),
+        ('right_column', 'orders.customer_id'),
+      ]) {
+        _expectSlotLabelCentered(
+          tester,
+          find.byKey(ValueKey('inline-slot-${join.id}-$key')),
+          label,
+        );
+      }
       await tester.tap(find.byKey(ValueKey('join-outcome-${join.id}')));
       await tester.pumpAndSettle();
       expect(find.text('Welche Zeilen sollen bleiben?'), findsOneWidget);
@@ -1897,6 +2772,11 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('OK'));
     await tester.pumpAndSettle();
+    _expectSlotLabelCentered(
+      tester,
+      columnsSlot,
+      'Orders.id, c."company,name"',
+    );
 
     final sql = const SqlCompiler().compileWorkspace(workspace.state.roots).sql;
     final db = sqlite3.openInMemory();
@@ -2386,9 +3266,23 @@ class _RecordingSqlRuntimeController extends SqlRuntimeController {
   final executedSql = <String>[];
 
   @override
-  Future<void> executeProgram(SqliteProgram program) async {
+  Future<void> executeProgram(
+    SqliteProgram program, {
+    bool allowOtherFiles = false,
+  }) async {
     executedSql.add(const SqliteDialectRenderer().render(program).sql);
   }
+}
+
+void _expectSlotLabelCentered(WidgetTester tester, Finder slot, String label) {
+  final paragraph = tester.renderObject<RenderParagraph>(
+    find.descendant(of: slot, matching: find.text(label)),
+  );
+  final firstGlyph = paragraph
+      .getBoxesForSelection(const TextSelection(baseOffset: 0, extentOffset: 1))
+      .single;
+  final labelCenter = paragraph.localToGlobal(firstGlyph.toRect().center);
+  expect(labelCenter.dy, closeTo(tester.getCenter(slot).dy, 0.5));
 }
 
 class _ReadyTranslationController extends TranslationController {
@@ -2399,6 +3293,16 @@ class _ReadyTranslationController extends TranslationController {
       ) {
     const messages = {
       'app.name': 'NodeQL',
+      'project.closeTitle': 'Close project',
+      'project.closeMessage': 'Save changes to {name} before closing?',
+      'project.closeCancel': 'Cancel',
+      'project.closeDiscard': 'Close without saving',
+      'project.closeSave': 'Save and close',
+      'project.unsaved': 'Unsaved changes',
+      'project.quitTitle': 'Quit NodeQL',
+      'project.quitMessage': 'Unsaved changes in: {names}',
+      'project.quitDiscard': 'Quit without saving',
+      'project.quitSave': 'Save all',
       'toolbar.mountDatabase': 'Mount .db',
       'toolbar.browseDatabase': 'Table browser',
       'toolbar.runSql': 'Run SQLite',
@@ -2582,4 +3486,44 @@ class _RtlTranslationController extends _ReadyTranslationController {
       ),
     );
   }
+}
+
+class _ProjectFilePicker extends FilePickerPlatform {
+  _ProjectFilePicker(this.paths);
+
+  final List<String> Function() paths;
+  int calls = 0;
+
+  @override
+  Future<List<PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    void Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    calls++;
+    expect(type, FileType.custom);
+    expect(allowedExtensions, contains('nodeql'));
+    return [for (final path in paths()) _ProjectPlatformFile(path)];
+  }
+}
+
+final class _ProjectPlatformFile extends PlatformFile {
+  _ProjectPlatformFile(String path) : uri = Uri.file(path);
+
+  @override
+  final Uri uri;
+
+  @override
+  String get name => uri.pathSegments.last;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

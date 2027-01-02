@@ -9,6 +9,52 @@ import 'package:nodeql/features/workbench/presentation/engine/sql_runtime.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 void main() {
+  for (final preview in [false, true]) {
+    test(
+      'a late ${preview ? "preview" : "execution"} cannot replace another project output',
+      () async {
+        final directory = Directory.systemTemp.createTempSync(
+          'nodeql-session-result-',
+        );
+        addTearDown(() => directory.deleteSync(recursive: true));
+        final path = '${directory.path}/first.sqlite';
+        final db = sqlite3.open(path);
+        db.execute('CREATE TABLE first_project (id INTEGER);');
+        db.close();
+        final controller = SqlRuntimeController();
+        addTearDown(controller.dispose);
+        await controller.attachDatabasePath(path);
+        final pending = preview
+            ? controller.executeReadOnlyPreview('SELECT 1 AS first_project;')
+            : controller.executeWithSnapshot('SELECT 1 AS first_project;');
+        const second = SqlRuntimeState(
+          dbPath: 'second-project.sqlite',
+          lastSql: 'SELECT 2;',
+          lastRows: [
+            {'second_project': '2'},
+          ],
+        );
+        controller.restoreSession(second);
+        await pending;
+        expect(controller.state, same(second));
+      },
+    );
+  }
+
+  test('a database attachment cannot cross a project switch', () async {
+    final directory = Directory.systemTemp.createTempSync('nodeql-session-db-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final path = '${directory.path}/first.sqlite';
+    sqlite3.open(path).close();
+    final controller = SqlRuntimeController();
+    addTearDown(controller.dispose);
+    final pending = controller.attachDatabasePath(path);
+    const second = SqlRuntimeState(dbPath: 'second-project.sqlite');
+    controller.restoreSession(second);
+    await pending;
+    expect(controller.state, same(second));
+  });
+
   test(
     'runs an isolate query from a provider-managed runtime controller',
     () async {
@@ -709,7 +755,7 @@ void main() {
       'table': 'archive.archived',
     });
     attach.next = attachedSelect;
-    await controller.executeProgram(program(attach));
+    await controller.executeProgram(program(attach), allowOtherFiles: true);
     expect(controller.state.lastRows.single['value'], 'stored');
 
     await controller.executeProgram(

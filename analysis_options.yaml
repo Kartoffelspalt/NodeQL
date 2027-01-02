@@ -19,6 +19,8 @@ analyzer:
     # Separate Flutter package with its own dependency graph and analyzer run.
     - tools/workshop_admin/**
     - tools/onboarding_studio/**
+    # School sources are analyzed in the assembled Flutter workspace.
+    - tools/nodeql_school/**
 include: package:flutter_lints/flutter.yaml
 
 linter:

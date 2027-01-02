@@ -1,67 +1,111 @@
 # AGENTS.md
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+NodeQL is a local-first Flutter app for building, learning, and running SQLite
+queries with visual nodes. It ships as a public desktop preview for macOS,
+Windows x64, and Linux x64. The browser build is a separate preview.
 
-## Development Commands
+## Code map
 
-- **Install dependencies**: `flutter pub get`
-- **Generate localization**: `flutter gen-l10n` (required after adding/modifying ARB files)
-- **Run tests**: `flutter test`
-- **Run a single test**: `flutter test test/<filename>_test.dart` or `flutter test --name="test description"`
-- **Run the app**: `flutter run -d macos` (or `-d windows`, `-d linux`, `-d chrome`, etc.)
-- **Analyze code**: `flutter analyze`
-- **Format code**: `flutter format lib/ test/`
+| Area | Where to start |
+| --- | --- |
+| App startup | `lib/main.dart` initializes SQLite and runs `NodeQlApp` in a Riverpod `ProviderScope`. `lib/core/app/nodeql_app.dart` configures `MaterialApp`, theme, and locale. `lib/ui/shell/workbench_shell.dart` hosts the workbench. |
+| Workbench | `lib/features/workbench/presentation/` holds `workbench_page.dart`, the layout controller, and widgets. Its `engine/` directory holds workspace editing, tab state, SQL compilation and import, execution, the database browser, and result exports. |
+| Nodes and docking | `lib/engine/block/` defines node kinds, JSON, reporter slots, and syntax. `lib/engine/workspace/` handles docking rules. |
+| Projects | `lib/domain/models/` defines project data. `lib/data/persistence/` handles JSON storage, and `lib/data/project/` handles paths, upgrades, and defaults. |
+| Workshops and onboarding | `lib/features/tutorial/` is the workshop player and catalog integration. Official workshops live in `assets/workshops/workshops.json`. The walkthrough runtime is in `lib/features/onboarding/`. |
+| Plugins and updates | `lib/engine/plugins/` handles Plugin SDK manifests, repositories, and data sources. `lib/core/update/` handles GitHub release checks and desktop update handoff. |
 
-## Project Structure & Architecture
+## Workbench changes
 
-The project follows a clean architecture with distinct layers:
+- Use Riverpod controllers for state changes. Start with `workspaceProvider`
+  for node editing, `workspaceTabsProvider` for query tabs and run scope, and
+  `sqlRuntimeProvider` for database state and execution. Preserve tab-specific
+  workspaces and the saved choice to run the active tab or all tabs.
+- For a native SQL node, check its type and JSON in `block_node.dart`, placement
+  and connectors in `block_syntax.dart`, palette and rendering in the workbench,
+  and labels in `sql_labels.dart`. Verify compilation in both Simple and
+  Advanced Mode. If the SQL can be imported, check `sql_to_nodes_compiler.dart`
+  as well. See the [node change guide](docs/node-ui-and-logic.md).
+- Preserve the read-only checks for automatic previews in
+  `sql_auto_execution_guard.dart` and `sql_runtime.dart` when changing compiled
+  SQL or execution. Check both automatic preview and explicit execution for
+  affected queries.
+- Keep existing project and node JSON readable. Give new fields compatible
+  defaults and preserve stable IDs for persisted nodes, plugins, workshops,
+  and workshop steps. Keep workshop exercises isolated from the active project.
+- Preserve the declarative plugin model and repository validation, including
+  manifest compatibility and SHA-256 checks. See the [Plugin SDK](docs/plugins/README.md).
 
-### Core Layers
-- `lib/core`: App bootstrap (`scratchql_app.dart`) and theme (`theme_controller.dart`, `app_theme.dart`)
-- `lib/localization`: Locale state (`locale_controller.dart`) and language metadata (`supported_languages.dart`)
-- `lib/domain`: Business models (`block_models.dart`, `project_models.dart`) and repository interfaces (`project_repository.dart`)
-- `lib/data`: Persistence implementation (`json_project_repository.dart`) and project factory (`default_project_factory.dart`)
-- `lib/engine`: Runtime systems:
-  - Runtime scheduler (`runtime_scheduler.dart`, `runtime_models.dart`)
-  - Block system (`block_node.dart`, `block_registry.dart`, `block_ast.dart`, `default_block_catalog.dart`)
-  - Workspace (`workspace_docking_service.dart`, `workspace_models.dart`)
-  - Stage (`stage_state.dart`)
-  - Extensions contract (`extension_contract.dart`)
-  - Broadcast bus (`runtime_broadcast_bus.dart`)
-- `lib/features`: Feature-level presentation and state wiring (workbench):
-  - Presentation: `workbench_page.dart`, `workbench_state.dart`, `stage_controller.dart`
-  - Engine integration: `engine/` subdirectory with SQL mode, runtime coordinator, workspace engine, stage engine, etc.
-  - Compilation: `script_compiler.dart`, `sql_compiler.dart`
-  - Styling: `scratch_style.dart`
-- `lib/ui`: Shell-level entry widgets (`workbench_shell.dart`)
-- `lib/main.dart`: Application entry point
+## Localization
 
-### Key Architectural Notes
-- **State Management**: Uses Flutter Riverpod (`flutter_riverpod`) for dependency injection and state management.
-- **Localization**: Full `gen_l10n` setup with ARB files for 11 languages (including Arabic RTL). All UI texts and block labels are localized via ARB keys.
-- **Routing**: Uses `go_router` for navigation.
-- **Block System**: Block definitions are serialized/deserialized via JSON; block metadata and serialization core exists in `lib/engine/block/`.
-- **Project Model**: JSON-based project model with repository contract in `lib/data/` and `lib/domain/`.
-- **Extensions**: Extension registration contract defined in `lib/engine/extensions/extension_contract.dart`.
+- Add runtime UI strings to `assets/translations/en.json` and use
+  `TranslationCatalog` through `translationControllerProvider` or
+  `translationCatalogOf(context)`. Development builds offer English and partial
+  German. Installed language packs fall back to English for missing strings.
+- For UI already using generated `AppLocalizations`, edit the relevant
+  `lib/l10n/app_*.arb` files and run `flutter gen-l10n`. Keep the generated
+  files under `lib/localization/generated/` in sync. `l10n.yaml` defines the
+  generation settings.
+- Keep placeholder names compatible with reviewed translations under
+  `translations/` and check RTL when changing layout. Keep the language
+  selector and the download button accessible together during onboarding.
+  See the [localization guide](docs/localization/README.md).
 
-## Internationalization
+## Browser and authoring tools
 
-- ARB files are located in `lib/l10n/` (source) and generated under `lib/localization/generated/`.
-- Supported languages: de, en, fr, es, it, pt, tr, ar (RTL), ja, ko, zh.
-- To add a new language: add ARB file in `lib/l10n/`, run `flutter gen-l10n`, and update `supported_languages.dart` if needed.
+- Keep native file, isolate, FFI, and SQLite imports behind conditional platform
+  adapters in `lib/core/platform/`. The web preview uses SQLite WASM and keeps
+  projects, databases, and settings in memory for the current browser tab. Keep
+  `assets/sqlite/sqlite3.wasm` in sync with the pinned `sqlite3` package and
+  preserve the `test/assets` symlink for browser tests.
+- Workshops, plugins, and the table browser use the desktop-feature notice on
+  web. See the [web preview guide](docs/WEB_PREVIEW.md) for deployment flags.
+- `tools/onboarding_studio` is a standalone Flutter tool for authoring
+  walkthrough JSON. Run dependency, format, analysis, and test commands from
+  that directory. See the [Onboarding Studio README](tools/onboarding_studio/README.md).
+- Workshop Admin is the `tools/workshop_admin` Git submodule. It has its own
+  dependency setup, CI, and releases. Keep the Admin entry point and editable
+  workshop library out of the public app. See the [Workshop Admin guide](docs/admin-workshop-build.md).
 
-## Testing
+## Development and verification
 
-- Unit and widget tests are located in the `test/` directory, mirroring the subsystem structure.
-- Baseline tests exist for runtime, serialization, localization, and workspace logic.
-- Run specific test suites: `flutter test test/<subsystem>/`
+Use the Flutter SDK pinned by [CI](.github/workflows/ci.yml), currently `3.44.9`.
+Use that SDK to regenerate the affected package's `pubspec.lock` when changing
+dependencies, then repeat the enforced install. Run these checks from the root
+as relevant to the change.
 
-## Common Tasks
+```bash
+flutter pub get --enforce-lockfile
+flutter gen-l10n
+dart format --output=none --set-exit-if-changed lib test tool
+flutter analyze
+flutter test
+dart run tool/validate_translations.dart
+```
 
-- **Adding a new block**: 
-  1. Define block metadata in `lib/engine/block/default_block_catalog.dart` or create a new block file.
-  2. Add localization keys in ARB files (`app_localizations_en.arb`, etc.) and run `flutter gen-l10n`.
-  3. Ensure block implements required interfaces from `lib/engine/block/block_node.dart`.
-- **Modifying UI/localized text**: Edit the relevant ARB file and run `flutter gen-l10n`.
-- **Updating dependencies**: Modify `pubspec.yaml` then run `flutter pub get`.
-- **Platform-specific adjustments**: Platform folders (`android/`, `ios/`, `linux/`, `macos/`, `web/`, `windows/`) contain native project configurations.
+- Run a focused suite with `flutter test test/workspace/` or a specific file
+  such as `flutter test test/runtime/sql_runtime_test.dart`.
+- Run the app with `flutter run -d macos`, `flutter run -d windows`, or
+  `flutter run -d linux`. The optional `source tool/flutter_with_build_number.sh`
+  wrapper increments `+BUILD` in `pubspec.yaml` before each `flutter run`.
+- For shared or web code, run `flutter test --platform chrome test/platform/web_preview_test.dart`
+  and `flutter build web --release`.
+- For release tooling, run `python3 -m unittest discover -s test/tool -p '*_test.py'`.
+  For BLA packaging checks, use Node.js 24 as in CI and run
+  `npm ci --prefix tool/bla --ignore-scripts --no-audit --no-fund` followed by
+  `npm test --prefix tool/bla`.
+
+## Desktop releases
+
+Follow the [release guide](docs/RELEASING.md) and the
+[Desktop Release workflow](.github/workflows/release.yml). Release notes come
+from the merged `dev` to `master` release PR. Keep both the SemVer release
+version and the `+BUILD` number increasing. On macOS, the installed
+`CFBundleVersion` and Sparkle `sparkle:version` use that build number.
+
+Preserve unsigned packaging when signing credentials are absent and keep the
+portable Windows ZIP and macOS DMG alongside the normal packages. Desktop
+builds use Flutter obfuscation and BLA packaging checks. Keep signing keys,
+credentials, and split debug symbols private. Release-time Gemini generation
+ships only complete, validated language packs and can fall back to the built-in
+catalogs and completed packs when generation fails.

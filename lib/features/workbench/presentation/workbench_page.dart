@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show AppExitResponse;
 import 'package:nodeql/core/licenses/license_page.dart';
 import 'package:flutter/foundation.dart';
 import 'package:nodeql/core/platform/picked_file.dart';
@@ -23,6 +24,7 @@ import 'package:nodeql/features/workbench/demo/web_demo_project.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_backwards_compiler.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_auto_execution_guard.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_compiler.dart';
+import 'package:nodeql/features/workbench/presentation/engine/sql_file_access.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_to_nodes_compiler.dart';
 import 'package:nodeql/features/workbench/presentation/engine/block_snap_diagnostics.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_labels.dart';
@@ -32,11 +34,16 @@ import 'package:nodeql/features/workbench/presentation/engine/sql_notice_localiz
 import 'package:nodeql/features/workbench/presentation/engine/plugin_registry.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_runtime.dart';
 import 'package:nodeql/features/workbench/presentation/engine/sql_result_export.dart';
+import 'package:nodeql/features/workbench/presentation/engine/exam_node_guard.dart';
+import 'package:nodeql/features/workbench/presentation/engine/exam_expression.dart';
 import 'package:nodeql/features/workbench/presentation/engine/workspace_engine.dart';
 import 'package:nodeql/features/workbench/presentation/engine/workspace_tabs.dart';
+import 'package:nodeql/features/workbench/presentation/engine/open_projects.dart';
+import 'package:nodeql/features/workbench/presentation/widgets/project_tabs_bar.dart';
 import 'package:nodeql/features/workbench/presentation/workbench_layout_controller.dart';
 import 'package:nodeql/features/workbench/presentation/scratch_style.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/block_shape_painter.dart';
+import 'package:nodeql/features/workbench/presentation/widgets/exam_expression_dialog.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/join_node_content.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/database_browser_dialog.dart';
 import 'package:nodeql/features/workbench/presentation/widgets/desktop_feature_notice.dart';
@@ -65,6 +72,8 @@ import 'package:nodeql/localization/supported_languages.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 import 'package:nodeql/core/platform/storage.dart';
+
+part 'exam_node_workspace.dart';
 
 const int _maxVisibleColumnSelections = 3;
 const String _appIconAsset = 'assets/appicon/iconv4dark.png';
@@ -417,7 +426,12 @@ Color _sqlColorForType(BlockType type) {
 }
 
 class WorkbenchPage extends ConsumerStatefulWidget {
-  const WorkbenchPage({super.key});
+  const WorkbenchPage({super.key, this.onOpenExam}) : _exam = null;
+
+  const WorkbenchPage._exam(this._exam) : onOpenExam = null;
+
+  final Future<void> Function()? onOpenExam;
+  final _ExamWorkbenchOptions? _exam;
 
   @override
   ConsumerState<WorkbenchPage> createState() => _WorkbenchPageState();
@@ -454,12 +468,15 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   String? _activeProjectPath;
   String? _activeProjectBookmark;
   String _activeProjectId = 'default';
-  String _activeProjectName = 'Untitled';
+  String? _activeProjectName;
   bool _autosaveEnabledForProject = true;
   List<Map<String, dynamic>> _recentProjects = <Map<String, dynamic>>[];
   Timer? _autosaveDebounce;
   bool _autosaveReady = false;
+  bool _openingExam = false;
   bool _projectLoadInProgress = false;
+  bool _projectPickerOpen = false;
+  bool _projectSaveAsInProgress = false;
   Timer? _livePreviewDebounce;
   String _lastLivePreviewSql = '';
   String? _livePreviewDatabasePath;
@@ -468,10 +485,23 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   bool _blockDiagnosticsRunning = false;
   int _blockDiagnosticsRunToken = 0;
   Future<void>? _pendingSave;
+  String? _savedFingerprint;
+  List<Map<String, dynamic>> _sessionEntries = <Map<String, dynamic>>[];
+  final Set<String> _trustedDatabases = <String>{};
+  bool _newApproval = false;
+
+  /// The runtime section of a project whose database was not connected.
+  Map<String, dynamic>? _unconnectedDatabase;
+  AppLifecycleListener? _exitListener;
+  bool _quitting = false;
   bool _startupHintShown = false;
   int _databaseBrowserKeyIndex = 0;
   int _onboardingImportKeyIndex = 0;
-  bool _showCustomSqlEditor = false;
+  bool _sqlEditorRequested = false;
+
+  /// The free SQL editor does not exist during an exam, whatever a stored
+  /// session asks for.
+  bool get _showCustomSqlEditor => widget._exam == null && _sqlEditorRequested;
   bool _executingCustomSql = false;
   DateTime? _databaseBrowserLastKeyAt;
   DateTime? _onboardingImportLastKeyAt;
@@ -490,6 +520,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   @override
   void initState() {
     super.initState();
+    if (widget._exam != null) return;
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
     _menuChannel.setMethodCallHandler(_handleNativeMenuAction);
     if (!kIsWeb && ref.read(workshopAdminPanelProvider) == null) {
@@ -505,6 +536,12 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       workspaceTabsProvider.select((state) => state.revision),
       (_, _) => _scheduleAutosave(),
     );
+    ref.listenManual<String?>(
+      sqlRuntimeProvider.select((state) => state.dbPath),
+      (_, _) => _scheduleAutosave(),
+    );
+    _customSqlController.addListener(_scheduleAutosave);
+    _exitListener = AppLifecycleListener(onExitRequested: _handleExitRequest);
     unawaited(_initializeAutosave());
     unawaited(_initializeFirstRunOnboarding());
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -547,8 +584,12 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
 
   @override
   void dispose() {
-    HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
-    _menuChannel.setMethodCallHandler(null);
+    if (widget._exam == null) {
+      HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
+      _menuChannel.setMethodCallHandler(null);
+    }
+    _exitListener?.dispose();
+    _customSqlController.removeListener(_scheduleAutosave);
     _autosaveDebounce?.cancel();
     _livePreviewDebounce?.cancel();
     _workspaceFocus.dispose();
@@ -676,42 +717,66 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
 
   @override
   Widget build(BuildContext context) {
-    final translationState = ref.watch(translationControllerProvider);
-    final catalog = translationState.catalog;
-    final locale = translationState.locale;
+    final exam = widget._exam;
+    final translationState = exam == null
+        ? ref.watch(translationControllerProvider)
+        : null;
+    final catalog = exam?.catalog ?? translationState!.catalog;
+    final locale = translationState?.locale ?? Locale(catalog.locale);
+    final projectName =
+        exam?.title ?? _activeProjectName ?? catalog.text('project.untitled');
     final onboarding = _useDefaultOnboarding && _activeOnboarding != null
         ? _availableOnboarding(defaultNodeQlOnboarding(catalog))
         : _activeOnboarding;
-    if (!kIsWeb &&
+    if (exam == null &&
+        !kIsWeb &&
         (_workshopMode || ref.watch(workshopAdminPanelProvider) != null)) {
-      return _WorkshopProviderScope(onExit: _exitWorkshop);
+      return _WorkshopProviderScope(
+        onExit: _exitWorkshop,
+        projectName: _workshopMode ? projectName : null,
+      );
     }
     // Keep this shell reactive to workspace edits; autosave itself is driven
     // by the listeners registered in initState rather than by build().
     ref.watch(workspaceProvider.select((state) => state.revision));
     ref.watch(workspaceTabsProvider.select((state) => state.revision));
     final workspaceRoots = ref.read(workspaceProvider).roots;
-    final runtime = ref.watch(sqlRuntimeProvider);
+    final runtimeState = ref.watch(sqlRuntimeProvider);
+    final runtime = exam == null
+        ? runtimeState
+        : SqlRuntimeState(
+            schemas: runtimeState.schemas,
+            lastRows: exam.resultRows,
+            lastMessage: exam.resultMessage,
+          );
     final mode = ref.watch(sqlModeProvider);
     final columnLinkMode = ref.watch(
       workspaceProvider.select((state) => state.columnLinkMode),
     );
-    final pluginState = kIsWeb
+    final pluginState = kIsWeb || exam != null
         ? const PluginPaletteState()
         : ref.watch(pluginPaletteProvider);
-    final executionRoots = ref
-        .read(workspaceTabsProvider.notifier)
-        .executionRoots();
+    final executionRoots = exam == null
+        ? ref.read(workspaceTabsProvider.notifier).executionRoots()
+        : examSafeRoots(
+            workspaceRoots,
+            {for (final schema in runtime.schemas) schema.name: schema.columns},
+            examTabQueries(
+              ref.read(workspaceTabsProvider.notifier).toProjectJson(),
+            ),
+          );
     final compileResult = _compiler.compileWorkspace(
       executionRoots,
       pluginBlocks: pluginState.blocksByQualifiedId,
     );
     final sql = compileResult.sql;
-    _scheduleLivePreview(
-      sql,
-      runtime.dbPath,
-      requiresManualExecution: requiresManualSqlExecution(executionRoots),
-    );
+    if (exam == null) {
+      _scheduleLivePreview(
+        sql,
+        runtime.dbPath,
+        requiresManualExecution: requiresManualSqlExecution(executionRoots),
+      );
+    }
     final nodeDiagnostics = _nodeDiagnostics(
       catalog: catalog,
       mode: mode,
@@ -721,7 +786,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     );
     return Shortcuts(
       shortcuts: <ShortcutActivator, Intent>{
-        ...const <ShortcutActivator, Intent>{
+        if (exam == null) ...const <ShortcutActivator, Intent>{
           SingleActivator(LogicalKeyboardKey.keyS, meta: true):
               _SaveProjectIntent(),
           SingleActivator(LogicalKeyboardKey.keyS, control: true):
@@ -739,7 +804,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
           SingleActivator(LogicalKeyboardKey.keyS, control: true, shift: true):
               _SaveProjectAsIntent(),
         },
-        if (!_showCustomSqlEditor) ...const <ShortcutActivator, Intent>{
+        if (!_showCustomSqlEditor &&
+            (exam?.enabled ?? true)) ...const <ShortcutActivator, Intent>{
           SingleActivator(LogicalKeyboardKey.tab, control: true):
               _CycleWorkspaceTabIntent(),
           SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true):
@@ -748,30 +814,32 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       },
       child: Actions(
         actions: <Type, Action<Intent>>{
-          _SaveProjectIntent: CallbackAction<_SaveProjectIntent>(
-            onInvoke: (_) {
-              unawaited(_saveProject(context));
-              return null;
-            },
-          ),
-          _NewProjectIntent: CallbackAction<_NewProjectIntent>(
-            onInvoke: (_) {
-              unawaited(_newProject(context));
-              return null;
-            },
-          ),
-          _OpenProjectIntent: CallbackAction<_OpenProjectIntent>(
-            onInvoke: (_) {
-              unawaited(_openProject(context));
-              return null;
-            },
-          ),
-          _SaveProjectAsIntent: CallbackAction<_SaveProjectAsIntent>(
-            onInvoke: (_) {
-              unawaited(_saveProjectAs(context));
-              return null;
-            },
-          ),
+          if (exam == null) ...{
+            _SaveProjectIntent: CallbackAction<_SaveProjectIntent>(
+              onInvoke: (_) {
+                unawaited(_saveProject(context));
+                return null;
+              },
+            ),
+            _NewProjectIntent: CallbackAction<_NewProjectIntent>(
+              onInvoke: (_) {
+                unawaited(_newProject(context));
+                return null;
+              },
+            ),
+            _OpenProjectIntent: CallbackAction<_OpenProjectIntent>(
+              onInvoke: (_) {
+                unawaited(_openProject(context));
+                return null;
+              },
+            ),
+            _SaveProjectAsIntent: CallbackAction<_SaveProjectAsIntent>(
+              onInvoke: (_) {
+                unawaited(_saveProjectAs(context));
+                return null;
+              },
+            ),
+          },
           _CycleWorkspaceTabIntent: CallbackAction<_CycleWorkspaceTabIntent>(
             onInvoke: (intent) {
               if (ref.read(workspaceProvider).draggingId == null &&
@@ -794,7 +862,9 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                   children: [
                     _TopBar(
                       catalog: catalog,
-                      languageChoices: translationState.languageChoices,
+                      projectName: projectName,
+                      languageChoices:
+                          translationState?.languageChoices ?? const [],
                       localeCode: locale.toLanguageTag(),
                       onLocale: (code) => ref
                           .read(translationControllerProvider.notifier)
@@ -807,46 +877,65 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                           : null,
                       canBrowseDb: runtime.dbPath != null,
                       onBrowseDb: () => unawaited(_openDatabaseBrowser()),
-                      onExecuteGuarded: () {
-                        if (compileResult.sql.trim().isEmpty) {
-                          ref
-                              .read(sqlRuntimeProvider.notifier)
-                              .setMessage(
-                                compileResult.warnings.isEmpty
-                                    ? catalog.text('runtime.noExecutable')
-                                    : _visibleCompileWarnings(
-                                        catalog: catalog,
-                                        mode: mode,
-                                        warnings: compileResult.warnings,
-                                      ),
+                      examActions: exam?.toolbarActions,
+                      onExecuteGuarded: exam != null
+                          ? exam.enabled &&
+                                    exam.onRun != null &&
+                                    sql.trim().isNotEmpty
+                                ? () => exam.onRun!(sql.trim())
+                                : null
+                          : () {
+                              if (compileResult.sql.trim().isEmpty) {
+                                ref
+                                    .read(sqlRuntimeProvider.notifier)
+                                    .setMessage(
+                                      compileResult.warnings.isEmpty
+                                          ? catalog.text('runtime.noExecutable')
+                                          : _visibleCompileWarnings(
+                                              catalog: catalog,
+                                              mode: mode,
+                                              warnings: compileResult.warnings,
+                                            ),
+                                    );
+                                return;
+                              }
+                              unawaited(
+                                _runProgram(
+                                  compileResult,
+                                  compileResult.warnings.isEmpty
+                                      ? null
+                                      : catalog.text(
+                                          'runtime.executedWithWarnings',
+                                          {
+                                            'warnings': _visibleCompileWarnings(
+                                              catalog: catalog,
+                                              mode: mode,
+                                              warnings: compileResult.warnings,
+                                            ),
+                                          },
+                                        ),
+                                ),
                               );
-                          return;
-                        }
-                        ref
-                            .read(sqlRuntimeProvider.notifier)
-                            .executeProgram(compileResult.program);
-                        if (compileResult.warnings.isNotEmpty) {
-                          ref
-                              .read(sqlRuntimeProvider.notifier)
-                              .setMessage(
-                                catalog.text('runtime.executedWithWarnings', {
-                                  'warnings': _visibleCompileWarnings(
-                                    catalog: catalog,
-                                    mode: mode,
-                                    warnings: compileResult.warnings,
-                                  ),
-                                }),
-                              );
-                        }
-                      },
+                            },
                       columnLinkMode: columnLinkMode,
-                      onColumnLinkModeChanged: () => ref
-                          .read(workspaceProvider.notifier)
-                          .setColumnLinkMode(!columnLinkMode),
+                      onColumnLinkModeChanged: exam?.enabled == false
+                          ? null
+                          : () => ref
+                                .read(workspaceProvider.notifier)
+                                .setColumnLinkMode(!columnLinkMode),
                       mode: mode,
                       onModeChanged: (next) =>
                           ref.read(sqlModeProvider.notifier).setMode(next),
-                      onSettings: () => _openSettings(context),
+                      onSettings: exam == null
+                          ? () => _openSettings(context)
+                          : exam.onSettings,
+                      showExamEntry: widget.onOpenExam != null,
+                      onOpenExam:
+                          _autosaveReady &&
+                              !_openingExam &&
+                              !_projectLoadInProgress
+                          ? _openExamMode
+                          : null,
                       onOnboarding: _startDefaultOnboarding,
                       databaseToolsKey:
                           _onboardingTargetKeys[OnboardingTarget
@@ -856,6 +945,17 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                       onWorkshop: _enterWorkshop,
                       onDiagnostics: () => _openBlockDiagnostics(context),
                     ),
+                    if (exam == null)
+                      ProjectTabsBar(
+                        projects: ref.watch(openProjectsProvider),
+                        activeProjectId: _activeProjectId,
+                        catalog: catalog,
+                        enabled: _canChangeProject && !_projectPickerOpen,
+                        onSelect: (id) => unawaited(_switchProject(id)),
+                        onClose: (id) => unawaited(_closeProject(id)),
+                        onOpen: () => unawaited(_openProject(context)),
+                        onNew: () => unawaited(_newProject(context)),
+                      ),
                     Expanded(
                       child: LayoutBuilder(
                         builder: (context, constraints) {
@@ -888,7 +988,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                 RuntimePanelLayoutMode.previewBottom =>
                                   runtimeExtents.$2,
                               };
-                          return Stack(
+                          final editor = Stack(
                             children: [
                               Positioned(
                                 top: 0,
@@ -966,6 +1066,10 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                                         ),
                                                     defaults: defaults,
                                                   );
+                                                  if (exam != null) {
+                                                    _workspaceFocus
+                                                        .requestFocus();
+                                                  }
                                                 },
                                               ),
                                             ),
@@ -1024,10 +1128,14 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                                                                 _workspaceTabsHeight,
                                                             diagnostics:
                                                                 nodeDiagnostics,
-                                                            onSaveProject: () =>
-                                                                _saveProject(
-                                                                  context,
-                                                                ),
+                                                            onSaveProject:
+                                                                exam == null
+                                                                ? () =>
+                                                                      _saveProject(
+                                                                        context,
+                                                                      )
+                                                                : exam.onSave ??
+                                                                      () async {},
                                                           ),
                                                         ),
                                                       ],
@@ -1064,6 +1172,11 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
                               ),
                             ],
                           );
+                          return exam?.enabled == false
+                              ? ExcludeFocus(
+                                  child: IgnorePointer(child: editor),
+                                )
+                              : editor;
                         },
                       ),
                     ),
@@ -1178,7 +1291,8 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     required bool requiresManualExecution,
   }) {
     final normalizedSql = sql.trim();
-    if (_showCustomSqlEditor ||
+    if (_projectLoadInProgress ||
+        _showCustomSqlEditor ||
         databasePath == null ||
         normalizedSql.isEmpty ||
         requiresManualExecution) {
@@ -1206,24 +1320,102 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   }
 
   Future<void> _executeLivePreview(String sql, String databasePath) async {
-    if (!mounted || _livePreviewDatabasePath != databasePath) return;
+    if (!mounted ||
+        _projectLoadInProgress ||
+        _livePreviewDatabasePath != databasePath) {
+      return;
+    }
     if (_livePreviewExecuting) {
       _queuedLivePreviewSql = sql;
       return;
     }
     if (sql == _lastLivePreviewSql) return;
     _livePreviewExecuting = true;
+    final projectId = _activeProjectId;
     try {
       await ref.read(sqlRuntimeProvider.notifier).executeReadOnlyPreview(sql);
-      _lastLivePreviewSql = sql;
+      if (mounted && projectId == _activeProjectId) _lastLivePreviewSql = sql;
     } finally {
       _livePreviewExecuting = false;
       final queued = _queuedLivePreviewSql;
       _queuedLivePreviewSql = null;
-      if (queued != null && queued != _lastLivePreviewSql) {
-        unawaited(_executeLivePreview(queued, databasePath));
+      final queuedDatabasePath = _livePreviewDatabasePath;
+      if (mounted &&
+          queued != null &&
+          queued != _lastLivePreviewSql &&
+          queuedDatabasePath != null) {
+        unawaited(_executeLivePreview(queued, queuedDatabasePath));
       }
     }
+  }
+
+  Future<void> _runProgram(
+    SqlCompileResult compiled,
+    String? warningMessage,
+  ) async {
+    final runtime = ref.read(sqlRuntimeProvider.notifier);
+    final needsApproval = sqlAccessesOtherFiles(compiled.sql);
+    if (needsApproval) {
+      final projectId = _activeProjectId;
+      final approved = await _confirmRisk(
+        title: 'security.otherFiles.title',
+        message: 'security.otherFiles.message',
+        detail: compiled.sql,
+        confirm: 'security.otherFiles.confirm',
+      );
+      if (!approved || projectId != _activeProjectId) return;
+    }
+    final execution = runtime.executeProgram(
+      compiled.program,
+      allowOtherFiles: needsApproval,
+    );
+    if (warningMessage != null) runtime.setMessage(warningMessage);
+    await execution;
+  }
+
+  Future<bool> _confirmRisk({
+    required String title,
+    required String message,
+    required String detail,
+    required String confirm,
+  }) async {
+    final catalog = ref.read(translationControllerProvider).catalog;
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(catalog.text(title)),
+        content: SizedBox(
+          width: 520,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(catalog.text(message)),
+                const SizedBox(height: 12),
+                SelectableText(
+                  detail,
+                  style: const TextStyle(fontFamily: 'monospace'),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey<String>('security-cancel'),
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(catalog.text('common.cancel')),
+          ),
+          FilledButton(
+            key: const ValueKey<String>('security-confirm'),
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(catalog.text(confirm)),
+          ),
+        ],
+      ),
+    );
+    return approved ?? false;
   }
 
   void _toggleCustomSqlEditor(String generatedSql) {
@@ -1235,7 +1427,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         selection: TextSelection.collapsed(offset: generatedSql.length),
       );
     }
-    setState(() => _showCustomSqlEditor = !_showCustomSqlEditor);
+    setState(() => _sqlEditorRequested = !_sqlEditorRequested);
   }
 
   Future<void> _executeCustomSqlFromEditor() async {
@@ -1270,7 +1462,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
           result.roots,
           name: catalog.text('runtime.ideImportTab'),
         );
-    setState(() => _showCustomSqlEditor = false);
+    setState(() => _sqlEditorRequested = false);
     final warningSuffix = result.warnings.isEmpty
         ? ''
         : catalog.text('runtime.ideImportPartial', <String, Object?>{
@@ -1292,7 +1484,16 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         await _loadWebDemoProject();
       }
     } finally {
-      if (mounted) _autosaveReady = true;
+      if (mounted) {
+        _captureActiveProject();
+        await _restoreOpenTabs();
+        // Only now does the registry list every tab again.
+        if (_newApproval) await _saveProjectRegistry();
+      }
+      if (mounted) {
+        setState(() => _autosaveReady = true);
+        await _syncRecentProjectsToNativeMenu();
+      }
     }
   }
 
@@ -1330,20 +1531,54 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
   }
 
   void _scheduleAutosave() {
-    if (!_autosaveReady ||
-        !_autosaveEnabledForProject ||
-        _projectLoadInProgress) {
-      _autosaveDebounce?.cancel();
-      return;
-    }
     _autosaveDebounce?.cancel();
+    if (!_autosaveReady || _projectLoadInProgress || _quitting) return;
     _autosaveDebounce = Timer(
       const Duration(milliseconds: 550),
-      _writeAutosave,
+      _persistSession,
     );
   }
 
-  Future<void> _writeAutosave() async {
+  /// Keeps the tab markers and the on-disk session up to date.
+  Future<void> _persistSession() async {
+    if (!mounted || _projectLoadInProgress || _workshopMode) return;
+    _captureActiveProject();
+    await _writeAutosave();
+    if (!mounted || _quitting) return;
+    try {
+      await _saveProjectRegistry();
+    } catch (_) {
+      // Best-effort, like the autosave. The next change retries.
+    }
+  }
+
+  Future<void> _openExamMode() async {
+    final openExam = widget.onOpenExam;
+    if (openExam == null || _openingExam || _projectLoadInProgress) return;
+    setState(() => _openingExam = true);
+    try {
+      await _pendingSave;
+      if (!mounted) return;
+      if (_autosaveEnabledForProject) {
+        _autosaveDebounce?.cancel();
+        await _writeAutosave(reportFailure: true);
+      } else {
+        await _saveProject(context);
+        if (_activeProjectPath == null) return;
+      }
+      if (mounted) await openExam();
+    } catch (_) {
+      if (!mounted) return;
+      final catalog = ref.read(translationControllerProvider).catalog;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(catalog.text('exam.transitionError'))),
+      );
+    } finally {
+      if (mounted) setState(() => _openingExam = false);
+    }
+  }
+
+  Future<void> _writeAutosave({bool reportFailure = false}) async {
     if (!_autosaveEnabledForProject || _projectLoadInProgress) return;
     // Snapshot both the project identity and its contents before the first
     // await. A project can be switched while the support directory is being
@@ -1352,241 +1587,489 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final projectId = _activeProjectId;
     final payload = jsonEncode(_projectEnvelope());
     try {
-      final support = await getApplicationSupportDirectory();
+      final autosave = await _snapshotFile(projectId);
       if (_projectLoadInProgress || projectId != _activeProjectId) return;
-      final autosave = fileAt(
-        p.join(support.path, 'nodeql_autosave_$projectId.nodeql'),
-      );
       await autosave.writeAsString(payload, flush: true);
     } catch (_) {
+      if (reportFailure) rethrow;
       // Autosave is best-effort. A later workspace change retries the write.
     }
   }
 
+  Future<File> _snapshotFile(String projectId) async {
+    final support = await getApplicationSupportDirectory();
+    return fileAt(p.join(support.path, 'nodeql_autosave_$projectId.nodeql'));
+  }
+
+  Future<void> _deleteSnapshot(String projectId) async {
+    final snapshot = await _snapshotFile(projectId);
+    if (await snapshot.exists()) await snapshot.delete();
+  }
+
+  /// The content to restore for a project: unsaved work from its snapshot, or
+  /// else its file. A null fingerprint means the content counts as saved.
+  Future<({String source, String? savedFingerprint})?> _readStoredProject(
+    String projectId, {
+    required String? path,
+    required String? savedFingerprint,
+  }) async {
+    final support = await getApplicationSupportDirectory();
+    String? snapshot;
+    for (final name in <String>[
+      'nodeql_autosave_$projectId.nodeql',
+      'nodeql_autosave_$projectId.sqp',
+      'scratchql_autosave_$projectId.scratchql',
+      'scratchql_autosave_$projectId.sqp',
+    ]) {
+      final file = fileAt(p.join(support.path, name));
+      if (!await file.exists()) continue;
+      snapshot = await _readBoundedProjectSource(file);
+      if (snapshot != null && snapshot.trim().isEmpty) snapshot = null;
+      break;
+    }
+    if (snapshot != null &&
+        savedFingerprint != null &&
+        projectFingerprint(snapshot) != savedFingerprint) {
+      return (source: snapshot, savedFingerprint: savedFingerprint);
+    }
+    if (path != null && await fileAt(path).exists()) {
+      try {
+        final source = await _readBoundedProjectSource(fileAt(path));
+        if (source != null && source.trim().isNotEmpty) {
+          return (source: source, savedFingerprint: null);
+        }
+      } catch (_) {}
+    }
+    if (snapshot == null) return null;
+    // Without a readable file or a recorded save, this work exists only here.
+    return (
+      source: snapshot,
+      savedFingerprint: savedFingerprint != null && path == null ? null : '',
+    );
+  }
+
+  Map<String, dynamic>? _sessionEntry(String projectId) =>
+      _sessionEntries.where((e) => e['id'] == projectId).firstOrNull;
+
   Future<bool> _restoreAutosave() async {
     await _loadProjectRegistry();
-    await _syncRecentProjectsToNativeMenu();
-    final active = _recentProjects
-        .where((p) => p['id'] == _activeProjectId)
-        .toList(growable: false);
-    if (active.isNotEmpty) {
-      _activeProjectName = '${active.first['name'] ?? 'Untitled'}';
-      _activeProjectBookmark = active.first['securityBookmark'] as String?;
-      _activeProjectPath = await _restoreProjectPath(active.first);
-      final activeProjectPath = _activeProjectPath;
-      if (activeProjectPath != null &&
-          await fileAt(activeProjectPath).exists()) {
-        try {
-          final source = await _readBoundedProjectSource(
-            fileAt(activeProjectPath),
-          );
-          if (source != null && source.trim().isNotEmpty) {
-            await _loadProjectPayload(source, projectPath: activeProjectPath);
-            return true;
-          }
-        } catch (_) {}
-      }
+    final session = _sessionEntry(_activeProjectId);
+    final entry =
+        session ??
+        _recentProjects.where((p) => p['id'] == _activeProjectId).firstOrNull;
+    if (entry != null) {
+      _activeProjectName = entry['name']?.toString();
+      _activeProjectBookmark = entry['securityBookmark'] as String?;
+      _activeProjectPath = await _restoreProjectPath(entry);
     }
-    final support = await getApplicationSupportDirectory();
-    final autosave = fileAt(
-      p.join(support.path, 'nodeql_autosave_$_activeProjectId.nodeql'),
+    final stored = await _readStoredProject(
+      _activeProjectId,
+      path: _activeProjectPath,
+      savedFingerprint: session?['savedFingerprint'] as String?,
     );
-    final legacySqpAutosave = fileAt(
-      p.join(support.path, 'nodeql_autosave_$_activeProjectId.sqp'),
-    );
-    final legacyScratchQlAutosave = fileAt(
-      p.join(support.path, 'scratchql_autosave_$_activeProjectId.scratchql'),
-    );
-    final legacyScratchQlSqpAutosave = fileAt(
-      p.join(support.path, 'scratchql_autosave_$_activeProjectId.sqp'),
-    );
-    final sourceFile = await autosave.exists()
-        ? autosave
-        : (await legacySqpAutosave.exists()
-              ? legacySqpAutosave
-              : (await legacyScratchQlAutosave.exists()
-                    ? legacyScratchQlAutosave
-                    : (await legacyScratchQlSqpAutosave.exists()
-                          ? legacyScratchQlSqpAutosave
-                          : null)));
-    if (sourceFile == null) return false;
-
-    final source = await _readBoundedProjectSource(sourceFile);
-    if (source == null || source.trim().isEmpty) return false;
-    await _loadProjectPayload(source);
-    await _syncRecentProjectsToNativeMenu();
+    if (stored == null) return false;
+    await _loadProjectPayload(stored.source, projectPath: _activeProjectPath);
+    _savedFingerprint = stored.savedFingerprint;
+    _customSqlController.text = session?['customSql'] as String? ?? '';
+    _sqlEditorRequested = session?['showSqlEditor'] as bool? ?? false;
     return true;
   }
 
-  Future<void> _newProject(BuildContext context) async {
-    final catalog = ref.read(translationControllerProvider).catalog;
-    final createDb = ValueNotifier<bool>(true);
-    final autosaveProject = ValueNotifier<bool>(true);
-    final projectName = TextEditingController(text: 'NodeQL Project');
-    final dbName = TextEditingController(text: 'nodeql_project');
-    final yes = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: Text(catalog.text('project.new.title')),
-        content: ValueListenableBuilder<bool>(
-          valueListenable: createDb,
-          builder: (context, value, _) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(catalog.text('project.new.reset')),
-              const SizedBox(height: 10),
-              TextField(
-                controller: projectName,
-                decoration: InputDecoration(
-                  isDense: true,
-                  labelText: catalog.text('project.new.projectName'),
-                ),
+  /// Brings back the other tabs of the last run without activating them.
+  Future<void> _restoreOpenTabs() async {
+    if (_sessionEntries.isEmpty) return;
+    final open = ref.read(openProjectsProvider.notifier);
+    final active = open.find(_activeProjectId)!;
+    final restored = <OpenProject>[];
+    for (final entry in _sessionEntries) {
+      final id = '${entry['id']}';
+      if (id == _activeProjectId) {
+        restored.add(active);
+        continue;
+      }
+      try {
+        final path = await _restoreProjectPath(entry);
+        final stored = await _readStoredProject(
+          id,
+          path: path,
+          savedFingerprint: entry['savedFingerprint'] as String?,
+        );
+        if (stored == null) continue;
+        restored.add(
+          OpenProject(
+            id: id,
+            name: '${entry['name']}',
+            path: path,
+            bookmark: entry['securityBookmark'] as String?,
+            source: stored.source,
+            savedFingerprint:
+                stored.savedFingerprint ?? projectFingerprint(stored.source),
+            customSql: entry['customSql'] as String? ?? '',
+            showSqlEditor: entry['showSqlEditor'] as bool? ?? false,
+          ),
+        );
+      } catch (_) {
+        // One unreadable project must not keep the others closed.
+      }
+    }
+    if (!restored.contains(active)) restored.add(active);
+    if (mounted) open.replaceAll(restored);
+  }
+
+  Future<AppExitResponse> _handleExitRequest() async {
+    if (!_autosaveReady) return AppExitResponse.exit;
+    if (_projectLoadInProgress ||
+        _projectSaveAsInProgress ||
+        _projectPickerOpen) {
+      return AppExitResponse.cancel;
+    }
+    setState(() => _projectPickerOpen = true);
+    try {
+      await _pendingSave;
+      _autosaveDebounce?.cancel();
+      // In a workshop the canvas holds the exercise, not the project, which
+      // was captured when the workshop opened.
+      if (!_workshopMode) {
+        _captureActiveProject();
+        await _writeAutosave();
+      }
+      if (!mounted) return AppExitResponse.exit;
+      final dirty = ref
+          .read(openProjectsProvider)
+          .where((project) => project.isDirty)
+          .toList();
+      if (dirty.isNotEmpty) {
+        final catalog = ref.read(translationControllerProvider).catalog;
+        final save = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(catalog.text('project.quitTitle')),
+            content: Text(
+              catalog.text('project.quitMessage', {
+                'names': dirty.map((project) => project.name).join(', '),
+              }),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(catalog.text('project.closeCancel')),
               ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Checkbox(
-                    value: value,
-                    onChanged: (v) => createDb.value = v ?? false,
-                  ),
-                  Expanded(
-                    child: Text(catalog.text('project.new.createDatabase')),
-                  ),
-                ],
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: Text(catalog.text('project.quitDiscard')),
               ),
-              ValueListenableBuilder<bool>(
-                valueListenable: autosaveProject,
-                builder: (context, autosaveEnabled, _) => Row(
-                  children: [
-                    Checkbox(
-                      value: autosaveEnabled,
-                      onChanged: (v) => autosaveProject.value = v ?? true,
-                    ),
-                    Expanded(child: Text(catalog.text('project.new.autosave'))),
-                  ],
-                ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(catalog.text('project.quitSave')),
               ),
-              if (value)
-                TextField(
-                  controller: dbName,
-                  decoration: InputDecoration(
-                    isDense: true,
-                    labelText: catalog.text('project.new.databaseName'),
-                  ),
-                ),
             ],
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(catalog.text('common.no')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(catalog.text('common.yes')),
-          ),
-        ],
-      ),
-    );
-    if (yes == true) {
-      final selectedDirectory = kIsWeb
-          ? (await getApplicationSupportDirectory()).path
-          : await FilePicker.getDirectoryPath(
-              dialogTitle: catalog.text('project.new.directoryDialog'),
-            );
-      if (selectedDirectory == null) {
-        dbName.dispose();
-        projectName.dispose();
-        createDb.dispose();
-        return;
-      }
-      final projectDirectory = directoryAt(selectedDirectory);
-      await projectDirectory.create(recursive: true);
-      final rawProjectName = projectName.text.trim().isEmpty
-          ? catalog.text('project.untitled')
-          : projectName.text.trim();
-      final projectPath = await _availableProjectPath(
-        projectDirectory,
-        rawProjectName,
-      );
-      ref.read(workspaceProvider.notifier).resetWithRoot();
-      ref
-          .read(workspaceTabsProvider.notifier)
-          .resetToCurrentWorkspace(
-            name: catalog.text('tabs.defaultName', {'number': '1'}),
-          );
-      if (createDb.value) {
-        try {
-          await ref
-              .read(sqlRuntimeProvider.notifier)
-              .createEmptyDatabase(
-                preferredName: dbName.text,
-                directoryPath: projectDirectory.path,
-              );
-        } catch (e) {
-          ref
-              .read(sqlRuntimeProvider.notifier)
-              .setMessage(
-                catalog.text('project.createDatabaseFailed', {'error': e}),
-              );
+        );
+        if (save == null || !mounted) return AppExitResponse.cancel;
+        if (save) {
+          for (final project in dirty) {
+            if (!await _saveBeforeExit(project)) return AppExitResponse.cancel;
+          }
+        } else {
+          await _discardBeforeExit(dirty);
         }
       }
-      setState(() {
-        _activeProjectPath = projectPath;
-        _activeProjectId = 'project_${DateTime.now().millisecondsSinceEpoch}';
-        _activeProjectName = rawProjectName;
-        _autosaveEnabledForProject = autosaveProject.value;
-        _upsertRecentProject();
-      });
-      await fileAt(
-        projectPath,
-      ).writeAsString(jsonEncode(_projectEnvelope()), flush: true);
-      await _rememberProjectBookmark(projectPath);
-      _upsertRecentProject();
       await _saveProjectRegistry();
-      await _syncRecentProjectsToNativeMenu();
+      return AppExitResponse.exit;
+    } finally {
+      if (mounted) setState(() => _projectPickerOpen = false);
     }
-    dbName.dispose();
-    projectName.dispose();
-    createDb.dispose();
-    autosaveProject.dispose();
+  }
+
+  /// Returns false when the project is still unsaved, which keeps the app open.
+  Future<bool> _saveBeforeExit(OpenProject project) async {
+    final path = project.path;
+    if (path != null) {
+      try {
+        await fileAt(path).writeAsString(project.source, flush: true);
+      } on Object catch (error) {
+        if (mounted) _showSaveFailed(project.name, error);
+        return false;
+      }
+      final fingerprint = projectFingerprint(project.source);
+      if (project.id == _activeProjectId) _savedFingerprint = fingerprint;
+      ref
+          .read(openProjectsProvider.notifier)
+          .remember(
+            OpenProject(
+              id: project.id,
+              name: project.name,
+              path: path,
+              bookmark: project.bookmark,
+              source: project.source,
+              savedFingerprint: fingerprint,
+              runtime: project.runtime,
+              customSql: project.customSql,
+              showSqlEditor: project.showSqlEditor,
+            ),
+          );
+      return true;
+    }
+    // A project without a file needs "Save As", which works on the active one.
+    if (_workshopMode) {
+      _exitWorkshop();
+      await WidgetsBinding.instance.endOfFrame;
+    }
+    setState(() => _projectPickerOpen = false);
+    await _switchProject(project.id);
+    if (!mounted || _activeProjectId != project.id) return false;
+    await _saveProject(context);
+    if (!mounted) return false;
+    setState(() => _projectPickerOpen = true);
+    return _activeProjectId != project.id;
+  }
+
+  Future<void> _discardBeforeExit(List<OpenProject> dirty) async {
+    _quitting = true;
+    final open = ref.read(openProjectsProvider.notifier);
+    for (final project in dirty) {
+      await _deleteSnapshot(project.id);
+      final path = project.path;
+      if (path == null || !await fileAt(path).exists()) open.close(project.id);
+    }
+    final remaining = ref.read(openProjectsProvider);
+    if (!remaining.any((project) => project.id == _activeProjectId)) {
+      _activeProjectId =
+          remaining.firstOrNull?.id ??
+          'project_${DateTime.now().microsecondsSinceEpoch}';
+    }
+  }
+
+  void _showSaveFailed(String name, Object error) {
+    final catalog = ref.read(translationControllerProvider).catalog;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          catalog.text('project.saveFailed', {'name': name, 'error': error}),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _newProject(BuildContext context) async {
+    if (!_canChangeProject || _projectPickerOpen) return;
+    setState(() => _projectPickerOpen = true);
+    try {
+      final catalog = ref.read(translationControllerProvider).catalog;
+      final createDb = ValueNotifier<bool>(true);
+      final autosaveProject = ValueNotifier<bool>(true);
+      final projectName = TextEditingController(text: 'NodeQL Project');
+      final dbName = TextEditingController(text: 'nodeql_project');
+      final yes = await showDialog<bool>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: Text(catalog.text('project.new.title')),
+          content: ValueListenableBuilder<bool>(
+            valueListenable: createDb,
+            builder: (context, value, _) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(catalog.text('project.new.openTab')),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: projectName,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    labelText: catalog.text('project.new.projectName'),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Checkbox(
+                      value: value,
+                      onChanged: (v) => createDb.value = v ?? false,
+                    ),
+                    Expanded(
+                      child: Text(catalog.text('project.new.createDatabase')),
+                    ),
+                  ],
+                ),
+                ValueListenableBuilder<bool>(
+                  valueListenable: autosaveProject,
+                  builder: (context, autosaveEnabled, _) => Row(
+                    children: [
+                      Checkbox(
+                        value: autosaveEnabled,
+                        onChanged: (v) => autosaveProject.value = v ?? true,
+                      ),
+                      Expanded(
+                        child: Text(catalog.text('project.new.autosave')),
+                      ),
+                    ],
+                  ),
+                ),
+                if (value)
+                  TextField(
+                    controller: dbName,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      labelText: catalog.text('project.new.databaseName'),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(catalog.text('common.no')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(catalog.text('common.yes')),
+            ),
+          ],
+        ),
+      );
+      if (yes == true) {
+        final selectedDirectory = kIsWeb
+            ? (await getApplicationSupportDirectory()).path
+            : await FilePicker.getDirectoryPath(
+                dialogTitle: catalog.text('project.new.directoryDialog'),
+              );
+        if (selectedDirectory == null) {
+          dbName.dispose();
+          projectName.dispose();
+          createDb.dispose();
+          return;
+        }
+        final projectDirectory = directoryAt(selectedDirectory);
+        await projectDirectory.create(recursive: true);
+        final rawProjectName = projectName.text.trim().isEmpty
+            ? catalog.text('project.untitled')
+            : projectName.text.trim();
+        final projectPath = await _availableProjectPath(
+          projectDirectory,
+          rawProjectName,
+        );
+        await _pendingSave;
+        if (!mounted || !_canChangeProject) return;
+        _autosaveDebounce?.cancel();
+        await _writeAutosave();
+        if (!mounted || !_canChangeProject) return;
+        _captureActiveProject();
+        setState(() => _projectLoadInProgress = true);
+        try {
+          _autosaveDebounce?.cancel();
+          _livePreviewDebounce?.cancel();
+          _unconnectedDatabase = null;
+          ref.read(sqlRuntimeProvider.notifier).clearDatabase();
+          _customSqlController.clear();
+          _sqlEditorRequested = false;
+          ref.read(workspaceProvider.notifier).resetWithRoot();
+          ref
+              .read(workspaceTabsProvider.notifier)
+              .resetToCurrentWorkspace(
+                name: catalog.text('tabs.defaultName', {'number': '1'}),
+              );
+          if (createDb.value) {
+            try {
+              await ref
+                  .read(sqlRuntimeProvider.notifier)
+                  .createEmptyDatabase(
+                    preferredName: dbName.text,
+                    directoryPath: projectDirectory.path,
+                  );
+            } catch (e) {
+              ref
+                  .read(sqlRuntimeProvider.notifier)
+                  .setMessage(
+                    catalog.text('project.createDatabaseFailed', {'error': e}),
+                  );
+            }
+          }
+          setState(() {
+            _activeProjectPath = projectPath;
+            _activeProjectId =
+                'project_${DateTime.now().microsecondsSinceEpoch}';
+            _activeProjectName = rawProjectName;
+            _savedFingerprint = null;
+            _autosaveEnabledForProject = autosaveProject.value;
+            _upsertRecentProject();
+          });
+          final payload = jsonEncode(_projectEnvelope());
+          await fileAt(projectPath).writeAsString(payload, flush: true);
+          _savedFingerprint = projectFingerprint(payload);
+          await _rememberProjectBookmark(projectPath);
+          _upsertRecentProject();
+          _captureActiveProject();
+          await _saveProjectRegistry();
+          await _syncRecentProjectsToNativeMenu();
+        } finally {
+          _projectLoadInProgress = false;
+          if (mounted) {
+            setState(() {});
+            _scheduleAutosave();
+          }
+        }
+      }
+      dbName.dispose();
+      projectName.dispose();
+      createDb.dispose();
+      autosaveProject.dispose();
+    } finally {
+      if (mounted) setState(() => _projectPickerOpen = false);
+    }
   }
 
   Future<void> _saveProjectAs(BuildContext context) async {
-    final catalog = ref.read(translationControllerProvider).catalog;
-    final serializedProject = jsonEncode(_projectEnvelope());
-    final savedFile = await FilePicker.saveFile(
-      dialogTitle: catalog.text('project.saveDialog'),
-      fileName: 'project.nodeql',
-      bytes: Uint8List.fromList(utf8.encode(serializedProject)),
-    );
-    // The browser download API returns null even after a successful download.
-    if (savedFile == null && !kIsWeb) return;
-    final path = kIsWeb
-        ? (_activeProjectPath ??
-              p.join(
-                (await getApplicationSupportDirectory()).path,
-                'project.nodeql',
-              ))
-        : savedFile!.toFilePath();
-    if (!mounted) return;
-    setState(() {
-      _activeProjectPath = path;
-      _activeProjectId = 'project_${DateTime.now().millisecondsSinceEpoch}';
-      _activeProjectName = _projectNameFromPath(path);
+    if (_projectLoadInProgress ||
+        _projectSaveAsInProgress ||
+        _projectPickerOpen) {
+      return;
+    }
+    setState(() => _projectSaveAsInProgress = true);
+    try {
+      final catalog = ref.read(translationControllerProvider).catalog;
+      final previousId = _activeProjectId;
+      final serializedProject = jsonEncode(_projectEnvelope());
+      final savedFile = await FilePicker.saveFile(
+        dialogTitle: catalog.text('project.saveDialog'),
+        fileName: 'project.nodeql',
+        bytes: Uint8List.fromList(utf8.encode(serializedProject)),
+      );
+      // The browser download API returns null even after a successful download.
+      if (savedFile == null && !kIsWeb) return;
+      final path = kIsWeb
+          ? (_activeProjectPath ??
+                p.join(
+                  (await getApplicationSupportDirectory()).path,
+                  'project.nodeql',
+                ))
+          : savedFile!.toFilePath();
+      if (!mounted) return;
+      setState(() {
+        _activeProjectPath = path;
+        _activeProjectId = 'project_${DateTime.now().millisecondsSinceEpoch}';
+        _activeProjectName = _projectNameFromPath(path);
+        _upsertRecentProject();
+      });
+      await fileAt(path).writeAsString(serializedProject, flush: true);
+      await _rememberProjectBookmark(path);
+      _savedFingerprint = projectFingerprint(serializedProject);
+      _captureActiveProject(replacingId: previousId);
+      await _deleteSnapshot(previousId);
+      await _writeAutosave();
       _upsertRecentProject();
-    });
-    await fileAt(path).writeAsString(serializedProject, flush: true);
-    await _rememberProjectBookmark(path);
-    _upsertRecentProject();
-    await _saveProjectRegistry();
-    await _syncRecentProjectsToNativeMenu();
+      await _saveProjectRegistry();
+      await _syncRecentProjectsToNativeMenu();
+    } finally {
+      if (mounted) setState(() => _projectSaveAsInProgress = false);
+    }
   }
 
   Future<void> _saveProject(BuildContext context) {
     final pendingSave = _pendingSave;
     if (pendingSave != null) return pendingSave;
+    if (!_autosaveReady || _projectLoadInProgress || _projectPickerOpen) {
+      return Future<void>.value();
+    }
 
     final save = _performSaveProject(context);
     _pendingSave = save;
@@ -1604,38 +2087,207 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       return;
     }
 
-    await fileAt(
-      path,
-    ).writeAsString(jsonEncode(_projectEnvelope()), flush: true);
+    final payload = jsonEncode(_projectEnvelope());
+    await fileAt(path).writeAsString(payload, flush: true);
+    _savedFingerprint = projectFingerprint(payload);
+    _captureActiveProject();
+    await _writeAutosave();
     _upsertRecentProject();
     await _saveProjectRegistry();
     await _syncRecentProjectsToNativeMenu();
   }
 
-  Future<void> _openProject(BuildContext context) async {
-    if (_projectLoadInProgress) return;
+  bool get _canChangeProject =>
+      _autosaveReady &&
+      !_projectLoadInProgress &&
+      !_projectSaveAsInProgress &&
+      !_executingCustomSql &&
+      !_blockDiagnosticsRunning;
+
+  void _captureActiveProject({String? replacingId}) {
     final catalog = ref.read(translationControllerProvider).catalog;
-    final result = await FilePicker.pickFile(
-      dialogTitle: catalog.text('project.openDialog'),
-      type: FileType.custom,
-      allowedExtensions: <String>['nodeql', 'scratchql', 'sqlq', 'sqp'],
-    );
-    final path = await pickedFilePath(result);
-    if (path == null) return;
-    if (!context.mounted) return;
-    final source = await _readProjectForOpening(context, path);
-    if (source == null) return;
-    final bookmark = await _createProjectBookmark(path);
-    final existing = _recentProjects.where((p) => p['path'] == path).toList();
-    await _activateLoadedProject(
-      source: source,
-      projectId: existing.isEmpty
-          ? 'project_${DateTime.now().millisecondsSinceEpoch}'
-          : '${existing.first['id']}',
-      name: _projectNameFromPath(path),
-      path: path,
-      bookmark: bookmark,
-    );
+    final source = jsonEncode(_projectEnvelope());
+    ref
+        .read(openProjectsProvider.notifier)
+        .remember(
+          OpenProject(
+            id: _activeProjectId,
+            name: _activeProjectName ?? catalog.text('project.untitled'),
+            path: _activeProjectPath,
+            bookmark: _activeProjectBookmark,
+            source: source,
+            savedFingerprint: _savedFingerprint ??= projectFingerprint(source),
+            runtime: ref.read(sqlRuntimeProvider),
+            customSql: _customSqlController.text,
+            showSqlEditor: _showCustomSqlEditor,
+          ),
+          replacingId: replacingId,
+        );
+  }
+
+  Future<void> _openProject(BuildContext context) async {
+    if (!_canChangeProject || _projectPickerOpen) return;
+    setState(() => _projectPickerOpen = true);
+    try {
+      final catalog = ref.read(translationControllerProvider).catalog;
+      final result = await FilePicker.pickFiles(
+        dialogTitle: catalog.text('project.openDialog'),
+        type: FileType.custom,
+        allowedExtensions: <String>['nodeql', 'scratchql', 'sqlq', 'sqp'],
+      );
+      if (result.isEmpty || !context.mounted) return;
+      final paths = <String>{};
+      for (final selected in result) {
+        if (!context.mounted) return;
+        String? path;
+        try {
+          path = await pickedFilePath(
+            selected,
+            maximumBytes: ProjectFileLimits.maxSourceBytes,
+          );
+          if (path == null || !context.mounted || !paths.add(path)) continue;
+          final open = ref.read(openProjectsProvider.notifier).findByPath(path);
+          if (open != null) {
+            await _switchProject(open.id, fromPicker: true);
+            continue;
+          }
+          final source = await _readProjectForOpening(context, path);
+          if (source == null || !mounted) continue;
+          final bookmark = await _createProjectBookmark(path);
+          if (!mounted) return;
+          final existing = _recentProjects
+              .where((project) => project['path'] == path)
+              .firstOrNull;
+          await _activateLoadedProject(
+            source: source,
+            projectId:
+                existing?['id']?.toString() ??
+                'project_${DateTime.now().microsecondsSinceEpoch}',
+            name: existing?['name']?.toString() ?? _projectNameFromPath(path),
+            path: path,
+            bookmark: bookmark,
+          );
+        } on Object catch (error) {
+          if (!context.mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                catalog.text('project.openFailed', {
+                  'name': path == null ? selected.name : p.basename(path),
+                  'error': error,
+                }),
+              ),
+            ),
+          );
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _projectPickerOpen = false);
+    }
+  }
+
+  Future<void> _closeProject(String id) async {
+    if (!_canChangeProject || _projectPickerOpen) return;
+    final projects = ref.read(openProjectsProvider.notifier);
+    if (projects.find(id) == null) return;
+    await _pendingSave;
+    if (!mounted) return;
+    _captureActiveProject();
+    final project = projects.find(id)!;
+    final catalog = ref.read(translationControllerProvider).catalog;
+    setState(() => _projectPickerOpen = true);
+    bool? choice = project.isDirty ? null : false;
+    try {
+      choice ??= await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(catalog.text('project.closeTitle')),
+          content: Text(
+            catalog.text('project.closeMessage', {'name': project.name}),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(catalog.text('project.closeCancel')),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(catalog.text('project.closeDiscard')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(catalog.text('project.closeSave')),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _projectPickerOpen = false);
+    }
+    if (choice == null || !mounted) return;
+    if (choice) {
+      if (project.path == null || kIsWeb) {
+        await _switchProject(id);
+        if (!mounted) return;
+        await _saveProject(context);
+        // A cancelled Save As keeps the unsaved project open.
+        if (_activeProjectId == id) return;
+        id = _activeProjectId;
+      } else {
+        try {
+          await fileAt(
+            project.path!,
+          ).writeAsString(project.source, flush: true);
+        } on Object catch (error) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  catalog.text('project.saveFailed', {
+                    'name': project.name,
+                    'error': error,
+                  }),
+                ),
+              ),
+            );
+          }
+          return;
+        }
+      }
+    }
+    if (!mounted) return;
+    final remaining = ref
+        .read(openProjectsProvider)
+        .where((project) => project.id != id)
+        .toList();
+    if (_activeProjectId == id) {
+      if (remaining.isNotEmpty) {
+        await _switchProject(remaining.last.id);
+        if (_activeProjectId == id) return;
+      } else {
+        _autosaveDebounce?.cancel();
+        _livePreviewDebounce?.cancel();
+        _unconnectedDatabase = null;
+        ref.read(sqlRuntimeProvider.notifier).clearDatabase();
+        ref.read(workspaceProvider.notifier).resetWithRoot();
+        ref.read(workspaceTabsProvider.notifier).resetToCurrentWorkspace();
+        _customSqlController.clear();
+        setState(() {
+          _activeProjectId = 'project_${DateTime.now().microsecondsSinceEpoch}';
+          _activeProjectName = null;
+          _activeProjectPath = null;
+          _activeProjectBookmark = null;
+          _savedFingerprint = null;
+          _autosaveEnabledForProject = true;
+          _sqlEditorRequested = false;
+        });
+        _captureActiveProject();
+      }
+    }
+    projects.close(id);
+    await _deleteSnapshot(id);
+    await _saveProjectRegistry();
+    if (mounted) setState(() {});
   }
 
   Future<String?> _readProjectForOpening(
@@ -1936,6 +2588,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     if (kIsWeb || _workshopMode) return;
     unawaited(ref.read(tutorialControllerProvider.notifier).initialize());
     _autosaveDebounce?.cancel();
+    if (_autosaveReady) _captureActiveProject();
     setState(() => _workshopMode = true);
   }
 
@@ -2311,9 +2964,13 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final dbRelativePath = dbPath != null && projectPath != null
         ? _relativePathIfInsideProject(dbPath, projectPath)
         : null;
-    final runtimePayload = <String, dynamic>{'dbPath': dbPath};
+    var runtimePayload = <String, dynamic>{'dbPath': dbPath};
     if (dbRelativePath != null) {
       runtimePayload['dbRelativePath'] = dbRelativePath;
+    }
+    // A declined database stays in the project file as it was written.
+    if (dbPath == null && _unconnectedDatabase != null) {
+      runtimePayload = _unconnectedDatabase!;
     }
     return <String, dynamic>{
       'format': 'nodeql_project_v2',
@@ -2336,7 +2993,11 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     return ProjectFilePaths.relativeDatabasePath(dbPath, projectPath);
   }
 
-  Future<void> _loadProjectPayload(String source, {String? projectPath}) async {
+  Future<void> _loadProjectPayload(
+    String source, {
+    String? projectPath,
+    SqlRuntimeState? sessionRuntime,
+  }) async {
     Map<String, dynamic>? decoded;
     try {
       decoded = jsonDecode(source) as Map<String, dynamic>;
@@ -2346,6 +3007,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     // first so projects without a database do not keep the previous project's
     // connection and query results.
     ref.read(sqlRuntimeProvider.notifier).clearDatabase();
+    _unconnectedDatabase = null;
 
     if (decoded == null || !_isProjectEnvelopeFormat(decoded['format'])) {
       _autosaveEnabledForProject = true;
@@ -2375,9 +3037,47 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
       runtime['dbRelativePath'] as String?,
       projectPath,
     );
-    if (dbPath != null && dbPath.trim().isNotEmpty) {
+    final named = dbPath != null && dbPath.trim().isNotEmpty;
+    if (sessionRuntime != null) {
+      ref.read(sqlRuntimeProvider.notifier).restoreSession(sessionRuntime);
+      if (named &&
+          sessionRuntime.dbPath == null &&
+          !await _isTrustedDatabase(dbPath, projectPath)) {
+        _unconnectedDatabase = runtime;
+      }
+    } else if (named) {
+      // Decide before touching the path: even checking whether a network
+      // path exists would contact its server.
+      if (!await _isTrustedDatabase(dbPath, projectPath)) {
+        if (!mounted) return;
+        final approved = await _confirmRisk(
+          title: 'security.database.title',
+          message: 'security.database.message',
+          detail: dbPath,
+          confirm: 'security.database.confirm',
+        );
+        if (!mounted) return;
+        if (!approved) {
+          _unconnectedDatabase = runtime;
+          return;
+        }
+        _trustedDatabases.add(dbPath);
+        _newApproval = true;
+      }
       await ref.read(sqlRuntimeProvider.notifier).attachDatabasePath(dbPath);
     }
+  }
+
+  Future<bool> _isTrustedDatabase(String dbPath, String? projectPath) async {
+    // The browser file system only holds files the user put there.
+    if (kIsWeb) return true;
+    final support = await getApplicationSupportDirectory();
+    return ProjectFilePaths.isTrustedDatabasePath(
+      dbPath,
+      projectPath: projectPath,
+      appDatabaseDirectory: p.join(support.path, 'nodeql_db'),
+      trustedPaths: _trustedDatabases,
+    );
   }
 
   String? _resolveProjectDbPath(
@@ -2400,7 +3100,12 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final idx = _recentProjects.indexWhere((p) => p['id'] == _activeProjectId);
     final item = <String, dynamic>{
       'id': _activeProjectId,
-      'name': _activeProjectName,
+      'name':
+          _activeProjectName ??
+          ref
+              .read(translationControllerProvider)
+              .catalog
+              .text('project.untitled'),
       'path': _activeProjectPath,
       if (_activeProjectBookmark != null)
         'securityBookmark': _activeProjectBookmark,
@@ -2451,6 +3156,12 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     final projects = (decoded['projects'] as List<dynamic>? ?? <dynamic>[])
         .cast<Map<String, dynamic>>();
     _recentProjects = projects;
+    _trustedDatabases.addAll(
+      (decoded['trustedDatabases'] as List<dynamic>? ?? <dynamic>[])
+          .whereType<String>(),
+    );
+    _sessionEntries = (decoded['openProjects'] as List<dynamic>? ?? <dynamic>[])
+        .cast<Map<String, dynamic>>();
   }
 
   Future<String?> _createProjectBookmark(String path) async {
@@ -2487,16 +3198,55 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
 
   Future<void> _saveProjectRegistry() async {
     final file = await _registryFile();
+    // Databases in use were chosen or approved here, so reopening is silent.
+    _trustedDatabases.addAll([
+      ?ref.read(sqlRuntimeProvider).dbPath,
+      for (final project in ref.read(openProjectsProvider))
+        ?project.runtime?.dbPath,
+    ]);
     final payload = <String, dynamic>{
       'activeProjectId': _activeProjectId,
       'projects': _recentProjects,
+      'openProjects': <Map<String, dynamic>>[
+        for (final project in ref.read(openProjectsProvider))
+          <String, dynamic>{
+            'id': project.id,
+            'name': project.name,
+            'path': project.path,
+            if (project.bookmark != null) 'securityBookmark': project.bookmark,
+            'savedFingerprint': project.savedFingerprint,
+            if (project.customSql.isNotEmpty) 'customSql': project.customSql,
+            'showSqlEditor': project.showSqlEditor,
+          },
+      ],
+      'trustedDatabases': _trustedDatabases.toList(),
       'version': 1,
     };
-    await file.writeAsString(jsonEncode(payload), flush: true);
+    // Synchronous, so overlapping saves cannot interleave in the file.
+    file.writeAsStringSync(jsonEncode(payload), flush: true);
   }
 
-  Future<void> _switchProject(String projectId) async {
-    if (_projectLoadInProgress || projectId == _activeProjectId) return;
+  Future<void> _switchProject(
+    String projectId, {
+    bool fromPicker = false,
+  }) async {
+    if (!_canChangeProject ||
+        (_projectPickerOpen && !fromPicker) ||
+        projectId == _activeProjectId) {
+      return;
+    }
+    final open = ref.read(openProjectsProvider.notifier).find(projectId);
+    if (open != null) {
+      await _activateLoadedProject(
+        source: open.source,
+        projectId: open.id,
+        name: open.name,
+        path: open.path,
+        bookmark: open.bookmark,
+        session: open,
+      );
+      return;
+    }
     final target = _recentProjects
         .where((p) => p['id'] == projectId)
         .toList(growable: false);
@@ -2509,7 +3259,7 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     await _activateLoadedProject(
       source: source,
       projectId: projectId,
-      name: '${target.first['name']}',
+      name: target.first['name']?.toString() ?? _projectNameFromPath(path),
       path: path,
       bookmark: target.first['securityBookmark'] as String?,
     );
@@ -2519,17 +3269,32 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
     required String source,
     required String projectId,
     required String name,
-    required String path,
+    required String? path,
     required String? bookmark,
+    OpenProject? session,
   }) async {
-    if (_projectLoadInProgress) return;
+    if (!_canChangeProject) return;
+    await _pendingSave;
+    if (!mounted || !_canChangeProject) return;
+    _autosaveDebounce?.cancel();
+    await _writeAutosave();
+    if (!mounted || !_canChangeProject) return;
+    _captureActiveProject();
+    final previous = ref
+        .read(openProjectsProvider.notifier)
+        .find(_activeProjectId)!;
     _projectLoadInProgress = true;
     _autosaveDebounce?.cancel();
+    _livePreviewDebounce?.cancel();
+    _lastLivePreviewSql = '';
+    _livePreviewDatabasePath = null;
+    _queuedLivePreviewSql = null;
 
     final previousId = _activeProjectId;
     final previousName = _activeProjectName;
     final previousPath = _activeProjectPath;
     final previousBookmark = _activeProjectBookmark;
+    final previousFingerprint = _savedFingerprint;
     var loaded = false;
     try {
       // Set identity before the workspace emits its revision changes. The
@@ -2540,22 +3305,54 @@ class _WorkbenchPageState extends ConsumerState<WorkbenchPage> {
         _activeProjectPath = path;
         _activeProjectBookmark = bookmark;
       });
-      await _loadProjectPayload(source, projectPath: path);
+      // Unset for saved content, so the loaded state becomes the reference.
+      _savedFingerprint = session != null && session.isDirty
+          ? session.savedFingerprint
+          : null;
+      await _loadProjectPayload(
+        source,
+        projectPath: path,
+        sessionRuntime: session?.runtime,
+      );
       if (!mounted) return;
+      _customSqlController.text = session?.customSql ?? '';
+      _sqlEditorRequested = session?.showSqlEditor ?? false;
+      _captureActiveProject();
+      loaded = true;
       _upsertRecentProject();
       await _saveProjectRegistry();
       await _syncRecentProjectsToNativeMenu();
-      loaded = true;
-    } catch (_) {
+    } catch (error) {
+      if (loaded) return;
+      if (!mounted) return;
+      await _loadProjectPayload(
+        previous.source,
+        projectPath: previous.path,
+        sessionRuntime: previous.runtime,
+      );
+      _customSqlController.text = previous.customSql;
+      _sqlEditorRequested = previous.showSqlEditor;
       if (!mounted) return;
       setState(() {
         _activeProjectId = previousId;
         _activeProjectName = previousName;
         _activeProjectPath = previousPath;
         _activeProjectBookmark = previousBookmark;
+        _savedFingerprint = previousFingerprint;
       });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ref.read(translationControllerProvider).catalog.text(
+              'project.openFailed',
+              {'name': name, 'error': error},
+            ),
+          ),
+        ),
+      );
     } finally {
       _projectLoadInProgress = false;
+      if (mounted) setState(() {});
       if (loaded && mounted) _scheduleAutosave();
     }
   }
@@ -3113,9 +3910,10 @@ class _SettingsGroup extends StatelessWidget {
 }
 
 class _WorkshopProviderScope extends StatelessWidget {
-  const _WorkshopProviderScope({required this.onExit});
+  const _WorkshopProviderScope({required this.onExit, this.projectName});
 
   final VoidCallback onExit;
+  final String? projectName;
 
   @override
   Widget build(BuildContext context) => ProviderScope(
@@ -3142,14 +3940,15 @@ class _WorkshopProviderScope extends StatelessWidget {
       }),
       sqlModeProvider.overrideWith((ref) => SqlModeController.session()),
     ],
-    child: _WorkshopWorkspaceView(onExit: onExit),
+    child: _WorkshopWorkspaceView(onExit: onExit, projectName: projectName),
   );
 }
 
 class _WorkshopWorkspaceView extends ConsumerStatefulWidget {
-  const _WorkshopWorkspaceView({required this.onExit});
+  const _WorkshopWorkspaceView({required this.onExit, this.projectName});
 
   final VoidCallback onExit;
+  final String? projectName;
 
   @override
   ConsumerState<_WorkshopWorkspaceView> createState() =>
@@ -3275,6 +4074,7 @@ class _WorkshopWorkspaceViewState
           children: [
             _WorkshopModeTopBar(
               catalog: catalog,
+              projectName: widget.projectName,
               authoring: authoring,
               showClose: adminPanelBuilder == null,
               languageChoices: translationState.languageChoices,
@@ -3677,7 +4477,8 @@ class _WorkshopWorkspaceViewState
               .text('tutorial.download.queryRejected'),
         );
       } else {
-        await runtime.executeWithSnapshot(sql);
+        // Lessons can be imported, so they never reach other files.
+        await runtime.executeWithSnapshot(sql, allowOtherFiles: false);
       }
       if (mounted &&
           stepToken == _authoredLoadToken &&
@@ -4732,6 +5533,7 @@ class _GuidedLearningCard extends StatelessWidget {
 class _WorkshopModeTopBar extends StatelessWidget {
   const _WorkshopModeTopBar({
     required this.catalog,
+    this.projectName,
     this.authoring = false,
     this.showClose = true,
     required this.languageChoices,
@@ -4751,6 +5553,7 @@ class _WorkshopModeTopBar extends StatelessWidget {
   });
 
   final TranslationCatalog catalog;
+  final String? projectName;
   final bool authoring;
   final bool showClose;
   final List<SupportedLanguage> languageChoices;
@@ -4771,6 +5574,95 @@ class _WorkshopModeTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = NodeQlWorkbenchColors.of(context);
+    final actions = <Widget>[
+      SegmentedButton<SqlAbstractionMode>(
+        key: const ValueKey('workshop-sql-mode'),
+        style: NodeQlDesign.modeSegmentedButtonStyle(context),
+        segments: [
+          ButtonSegment(
+            value: SqlAbstractionMode.simple,
+            label: Text(catalog.text('toolbar.simple')),
+          ),
+          ButtonSegment(
+            value: SqlAbstractionMode.advanced,
+            label: Text(catalog.text('toolbar.advanced')),
+          ),
+        ],
+        selected: <SqlAbstractionMode>{mode},
+        onSelectionChanged: (selection) => onModeChanged(selection.first),
+      ),
+      const SizedBox(width: 10),
+      DropdownButton<String>(
+        key: const ValueKey<String>('workshop-language-selector'),
+        value: localeCode,
+        dropdownColor: colors.panelElevated,
+        iconEnabledColor: colors.topBarForeground,
+        underline: const SizedBox.shrink(),
+        style: Theme.of(
+          context,
+        ).textTheme.bodyMedium?.copyWith(color: colors.topBarForeground),
+        items: languageChoices
+            .map(
+              (language) => DropdownMenuItem<String>(
+                value: language.code,
+                child: Text(
+                  language.nativeName,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: colors.topBarForeground,
+                  ),
+                ),
+              ),
+            )
+            .toList(),
+        onChanged: (value) {
+          if (value != null) onLocale(value);
+        },
+      ),
+      const SizedBox(width: 10),
+      if (!authoring)
+        FilledButton.icon(
+          key: const ValueKey('workshop-run-sqlite'),
+          onPressed: running ? null : onRun,
+          style: guideRun
+              ? FilledButton.styleFrom(
+                  side: const BorderSide(color: _workshopFocusColor, width: 2),
+                )
+              : null,
+          icon: running
+              ? const SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.play_arrow_rounded),
+          label: Text(catalog.text('toolbar.runSql')),
+        ),
+      IconButton(
+        key: const ValueKey('workshop-column-link-tool'),
+        onPressed: onToggleColumnLink,
+        tooltip: catalog.text('toolbar.connectColumns'),
+        isSelected: columnLinkMode,
+        selectedIcon: const Icon(Icons.link_rounded),
+        icon: const Icon(Icons.format_paint_outlined),
+        style: guideColumnLink
+            ? IconButton.styleFrom(
+                side: const BorderSide(color: _workshopFocusColor, width: 2),
+              )
+            : null,
+      ),
+      const SizedBox(width: 10),
+      if (!authoring)
+        FilledButton.icon(
+          key: const ValueKey('workshop-choose-path'),
+          onPressed: onLessons,
+          icon: const Icon(Icons.route_outlined),
+          label: Text(catalog.text('tutorial.window.paths')),
+        ),
+      const SizedBox(width: 6),
+      if (!authoring && adminAction != null) ...[
+        adminAction!,
+        const SizedBox(width: 6),
+      ],
+    ];
     return Container(
       height: 68,
       padding: const EdgeInsets.symmetric(horizontal: 18),
@@ -4804,6 +5696,7 @@ class _WorkshopModeTopBar extends StatelessWidget {
                     fontWeight: FontWeight.w800,
                   ),
                 ),
+                if (projectName case final name?) _ProjectNameLabel(name),
                 Text(
                   catalog.text(
                     authoring
@@ -4817,99 +5710,16 @@ class _WorkshopModeTopBar extends StatelessWidget {
               ],
             ),
           ),
-          SegmentedButton<SqlAbstractionMode>(
-            key: const ValueKey('workshop-sql-mode'),
-            style: NodeQlDesign.modeSegmentedButtonStyle(context),
-            segments: [
-              ButtonSegment(
-                value: SqlAbstractionMode.simple,
-                label: Text(catalog.text('toolbar.simple')),
+          Expanded(
+            flex: 3,
+            child: Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(mainAxisSize: MainAxisSize.min, children: actions),
               ),
-              ButtonSegment(
-                value: SqlAbstractionMode.advanced,
-                label: Text(catalog.text('toolbar.advanced')),
-              ),
-            ],
-            selected: <SqlAbstractionMode>{mode},
-            onSelectionChanged: (selection) => onModeChanged(selection.first),
-          ),
-          const SizedBox(width: 10),
-          DropdownButton<String>(
-            key: const ValueKey<String>('workshop-language-selector'),
-            value: localeCode,
-            dropdownColor: colors.panelElevated,
-            iconEnabledColor: colors.topBarForeground,
-            underline: const SizedBox.shrink(),
-            style: Theme.of(
-              context,
-            ).textTheme.bodyMedium?.copyWith(color: colors.topBarForeground),
-            items: languageChoices
-                .map(
-                  (language) => DropdownMenuItem<String>(
-                    value: language.code,
-                    child: Text(
-                      language.nativeName,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: colors.topBarForeground,
-                      ),
-                    ),
-                  ),
-                )
-                .toList(),
-            onChanged: (value) {
-              if (value != null) onLocale(value);
-            },
-          ),
-          const SizedBox(width: 10),
-          if (!authoring)
-            FilledButton.icon(
-              key: const ValueKey('workshop-run-sqlite'),
-              onPressed: running ? null : onRun,
-              style: guideRun
-                  ? FilledButton.styleFrom(
-                      side: const BorderSide(
-                        color: _workshopFocusColor,
-                        width: 2,
-                      ),
-                    )
-                  : null,
-              icon: running
-                  ? const SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.play_arrow_rounded),
-              label: Text(catalog.text('toolbar.runSql')),
             ),
-          IconButton(
-            key: const ValueKey('workshop-column-link-tool'),
-            onPressed: onToggleColumnLink,
-            tooltip: catalog.text('toolbar.connectColumns'),
-            isSelected: columnLinkMode,
-            selectedIcon: const Icon(Icons.link_rounded),
-            icon: const Icon(Icons.format_paint_outlined),
-            style: guideColumnLink
-                ? IconButton.styleFrom(
-                    side: const BorderSide(
-                      color: _workshopFocusColor,
-                      width: 2,
-                    ),
-                  )
-                : null,
           ),
-          const SizedBox(width: 10),
-          if (!authoring)
-            FilledButton.icon(
-              key: const ValueKey('workshop-choose-path'),
-              onPressed: onLessons,
-              icon: const Icon(Icons.route_outlined),
-              label: Text(catalog.text('tutorial.window.paths')),
-            ),
-          const SizedBox(width: 6),
-          if (!authoring && adminAction != null) ...[
-            adminAction!,
-            const SizedBox(width: 6),
-          ],
           if (showClose)
             IconButton(
               key: const ValueKey('workshop-mode-exit'),
@@ -5049,9 +5859,31 @@ class _WorkshopGuideStep extends StatelessWidget {
   }
 }
 
+class _ProjectNameLabel extends StatelessWidget {
+  const _ProjectNameLabel(this.name);
+
+  final String name;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: name,
+    excludeFromSemantics: true,
+    child: Text(
+      name,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+        color: NodeQlWorkbenchColors.of(context).topBarForeground,
+        fontWeight: FontWeight.w600,
+      ),
+    ),
+  );
+}
+
 class _TopBar extends StatelessWidget {
   const _TopBar({
     required this.catalog,
+    required this.projectName,
     required this.languageChoices,
     required this.localeCode,
     required this.onLocale,
@@ -5066,14 +5898,18 @@ class _TopBar extends StatelessWidget {
     required this.mode,
     required this.onModeChanged,
     required this.onSettings,
+    required this.showExamEntry,
+    required this.onOpenExam,
     required this.onOnboarding,
     required this.databaseToolsKey,
     required this.workshopKey,
     required this.onWorkshop,
     required this.onDiagnostics,
+    this.examActions,
   });
 
   final TranslationCatalog catalog;
+  final String projectName;
   final List<SupportedLanguage> languageChoices;
   final String localeCode;
   final ValueChanged<String> onLocale;
@@ -5082,22 +5918,26 @@ class _TopBar extends StatelessWidget {
   final String? mountedDatabaseName;
   final bool canBrowseDb;
   final VoidCallback onBrowseDb;
-  final VoidCallback onExecuteGuarded;
+  final VoidCallback? onExecuteGuarded;
   final bool columnLinkMode;
-  final VoidCallback onColumnLinkModeChanged;
+  final VoidCallback? onColumnLinkModeChanged;
   final SqlAbstractionMode mode;
   final ValueChanged<SqlAbstractionMode> onModeChanged;
-  final VoidCallback onSettings;
+  final VoidCallback? onSettings;
+  final bool showExamEntry;
+  final VoidCallback? onOpenExam;
   final VoidCallback onOnboarding;
   final Key databaseToolsKey;
   final Key workshopKey;
   final VoidCallback onWorkshop;
   final VoidCallback onDiagnostics;
+  final List<Widget>? examActions;
 
   @override
   Widget build(BuildContext context) {
     final workbenchColors = NodeQlWorkbenchColors.of(context);
     final surfaceStyle = NodeQlSurfaceStyle.of(context);
+    final exam = examActions != null;
     return Container(
       height: _workbenchToolbarHeight,
       padding: const EdgeInsets.symmetric(horizontal: NodeQlDesign.space4),
@@ -5113,95 +5953,109 @@ class _TopBar extends StatelessWidget {
       ),
       child: Row(
         children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(surfaceStyle.radiusSmall),
+            child: const _NodeQlAppIcon(size: 36),
+          ),
+          const SizedBox(width: NodeQlDesign.space2),
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: math.min(240, MediaQuery.sizeOf(context).width * .20),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  catalog.text('app.name'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                    color: workbenchColors.topBarForeground,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                _ProjectNameLabel(projectName),
+              ],
+            ),
+          ),
+          const SizedBox(width: NodeQlDesign.space4),
           Expanded(
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(
-                      surfaceStyle.radiusSmall,
-                    ),
-                    child: const _NodeQlAppIcon(size: 36),
-                  ),
-                  const SizedBox(width: NodeQlDesign.space2),
-                  Text(
-                    catalog.text('app.name'),
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      color: workbenchColors.topBarForeground,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  const SizedBox(width: NodeQlDesign.space4),
                   KeyedSubtree(
                     key: databaseToolsKey,
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Tooltip(
-                          message: catalog.text('toolbar.mountDatabase'),
-                          child: NodeQlBrutalPressable(
-                            child: OutlinedButton.icon(
-                              onPressed: onPickDb,
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor:
-                                    workbenchColors.topBarForeground,
-                                side: BorderSide(
-                                  color: workbenchColors.border,
-                                  width: surfaceStyle.borderWidth,
-                                ),
-                              ),
-                              icon: const Icon(
-                                Icons.storage_outlined,
-                                size: 18,
-                              ),
-                              label: ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  maxWidth: 160,
-                                ),
-                                child: Text(
-                                  mountedDatabaseName ??
-                                      catalog.text('toolbar.mountDatabase'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: NodeQlDesign.space2),
-                        _DesktopFeatureGate(
-                          featureName: catalog.text('toolbar.browseDatabase'),
-                          catalog: catalog,
-                          builder: (showNotice) => Tooltip(
-                            message: catalog.text('toolbar.browseDatabase'),
+                        if (!exam) ...[
+                          Tooltip(
+                            message: catalog.text('toolbar.mountDatabase'),
                             child: NodeQlBrutalPressable(
-                              child: OutlinedButton(
-                                key: const ValueKey<String>(
-                                  'open-database-browser',
-                                ),
-                                onPressed:
-                                    showNotice ??
-                                    (canBrowseDb ? onBrowseDb : null),
+                              child: OutlinedButton.icon(
+                                onPressed: onPickDb,
                                 style: OutlinedButton.styleFrom(
                                   foregroundColor:
                                       workbenchColors.topBarForeground,
-                                  fixedSize: const Size(44, 40),
-                                  padding: EdgeInsets.zero,
                                   side: BorderSide(
                                     color: workbenchColors.border,
                                     width: surfaceStyle.borderWidth,
                                   ),
                                 ),
-                                child: const Icon(
-                                  Icons.table_chart_outlined,
+                                icon: const Icon(
+                                  Icons.storage_outlined,
                                   size: 18,
+                                ),
+                                label: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 160,
+                                  ),
+                                  child: Text(
+                                    mountedDatabaseName ??
+                                        catalog.text('toolbar.mountDatabase'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: NodeQlDesign.space2),
+                          const SizedBox(width: NodeQlDesign.space2),
+                          _DesktopFeatureGate(
+                            featureName: catalog.text('toolbar.browseDatabase'),
+                            catalog: catalog,
+                            builder: (showNotice) => Tooltip(
+                              message: catalog.text('toolbar.browseDatabase'),
+                              child: NodeQlBrutalPressable(
+                                child: OutlinedButton(
+                                  key: const ValueKey<String>(
+                                    'open-database-browser',
+                                  ),
+                                  onPressed:
+                                      showNotice ??
+                                      (canBrowseDb ? onBrowseDb : null),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor:
+                                        workbenchColors.topBarForeground,
+                                    fixedSize: const Size(44, 40),
+                                    padding: EdgeInsets.zero,
+                                    side: BorderSide(
+                                      color: workbenchColors.border,
+                                      width: surfaceStyle.borderWidth,
+                                    ),
+                                  ),
+                                  child: const Icon(
+                                    Icons.table_chart_outlined,
+                                    size: 18,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: NodeQlDesign.space2),
+                        ],
                         NodeQlBrutalPressable(
                           radius: surfaceStyle.radiusMedium,
                           child: FilledButton.icon(
@@ -5212,7 +6066,11 @@ class _TopBar extends StatelessWidget {
                               Icons.play_arrow_rounded,
                               size: 19,
                             ),
-                            label: Text(catalog.text('toolbar.runSql')),
+                            label: Text(
+                              catalog.text(
+                                exam ? 'exam.runSql' : 'toolbar.runSql',
+                              ),
+                            ),
                           ),
                         ),
                       ],
@@ -5236,104 +6094,117 @@ class _TopBar extends StatelessWidget {
                     icon: const Icon(Icons.format_paint_outlined),
                   ),
                   const SizedBox(width: NodeQlDesign.space1),
-                  SegmentedButton<SqlAbstractionMode>(
-                    key: const ValueKey<String>('workbench-sql-mode'),
-                    style: NodeQlDesign.modeSegmentedButtonStyle(context),
-                    segments: [
-                      ButtonSegment(
-                        value: SqlAbstractionMode.simple,
-                        label: Text(catalog.text('toolbar.simple')),
-                      ),
-                      ButtonSegment(
-                        value: SqlAbstractionMode.advanced,
-                        label: Text(catalog.text('toolbar.advanced')),
-                      ),
-                    ],
-                    selected: <SqlAbstractionMode>{mode},
-                    onSelectionChanged: (selection) =>
-                        onModeChanged(selection.first),
-                  ),
+                  if (!exam)
+                    SegmentedButton<SqlAbstractionMode>(
+                      key: const ValueKey<String>('workbench-sql-mode'),
+                      style: NodeQlDesign.modeSegmentedButtonStyle(context),
+                      segments: [
+                        ButtonSegment(
+                          value: SqlAbstractionMode.simple,
+                          label: Text(catalog.text('toolbar.simple')),
+                        ),
+                        ButtonSegment(
+                          value: SqlAbstractionMode.advanced,
+                          label: Text(catalog.text('toolbar.advanced')),
+                        ),
+                      ],
+                      selected: <SqlAbstractionMode>{mode},
+                      onSelectionChanged: (selection) =>
+                          onModeChanged(selection.first),
+                    ),
                   const SizedBox(width: NodeQlDesign.space2),
+                  if (exam) ...examActions!,
                 ],
               ),
             ),
           ),
           const SizedBox(width: NodeQlDesign.space2),
-          Row(
-            key: const ValueKey('toolbar-language-controls'),
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              DropdownButton<String>(
-                key: const ValueKey('toolbar-language-selector'),
-                value: localeCode,
-                dropdownColor: workbenchColors.panelElevated,
-                iconEnabledColor: workbenchColors.topBarForeground,
-                underline: const SizedBox.shrink(),
-                style: TextStyle(color: workbenchColors.topBarForeground),
-                items: languageChoices
-                    .map(
-                      (l) => DropdownMenuItem(
-                        value: l.code,
-                        child: Text(
-                          l.nativeName,
-                          style: TextStyle(
-                            color: workbenchColors.topBarForeground,
+          if (!exam) ...[
+            Row(
+              key: const ValueKey('toolbar-language-controls'),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButton<String>(
+                  key: const ValueKey('toolbar-language-selector'),
+                  value: localeCode,
+                  dropdownColor: workbenchColors.panelElevated,
+                  iconEnabledColor: workbenchColors.topBarForeground,
+                  underline: const SizedBox.shrink(),
+                  style: TextStyle(color: workbenchColors.topBarForeground),
+                  items: languageChoices
+                      .map(
+                        (l) => DropdownMenuItem(
+                          value: l.code,
+                          child: Text(
+                            l.nativeName,
+                            style: TextStyle(
+                              color: workbenchColors.topBarForeground,
+                            ),
                           ),
                         ),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (v) {
-                  if (v != null) onLocale(v);
-                },
-              ),
-              IconButton(
-                key: const ValueKey('toolbar-manage-languages'),
-                tooltip: catalog.text('languages.title'),
-                color: workbenchColors.topBarForeground,
-                onPressed: onManageLanguages,
-                icon: const Icon(Icons.download_outlined),
-              ),
-            ],
-          ),
-          IconButton(
-            key: const ValueKey<String>('open-onboarding'),
-            onPressed: onOnboarding,
-            tooltip: catalog.text('toolbar.onboarding'),
-            color: workbenchColors.topBarForeground,
-            icon: const Icon(Icons.help_outline_rounded),
-          ),
+                      )
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) onLocale(v);
+                  },
+                ),
+                IconButton(
+                  key: const ValueKey('toolbar-manage-languages'),
+                  tooltip: catalog.text('languages.title'),
+                  color: workbenchColors.topBarForeground,
+                  onPressed: onManageLanguages,
+                  icon: const Icon(Icons.download_outlined),
+                ),
+              ],
+            ),
+            IconButton(
+              key: const ValueKey<String>('open-onboarding'),
+              onPressed: onOnboarding,
+              tooltip: catalog.text('toolbar.onboarding'),
+              color: workbenchColors.topBarForeground,
+              icon: const Icon(Icons.help_outline_rounded),
+            ),
+          ],
           IconButton(
             onPressed: onSettings,
             tooltip: catalog.text('toolbar.settings'),
             color: workbenchColors.topBarForeground,
             icon: const Icon(Icons.settings),
           ),
+          if (showExamEntry)
+            IconButton(
+              key: const ValueKey<String>('open-exam-mode'),
+              onPressed: onOpenExam,
+              tooltip: catalog.text('exam.title'),
+              color: workbenchColors.topBarForeground,
+              icon: const Icon(Icons.assignment_outlined),
+            ),
           const SizedBox(width: NodeQlDesign.space2),
-          _DesktopFeatureGate(
-            featureName: catalog.text('toolbar.workshop'),
-            catalog: catalog,
-            builder: (showNotice) => KeyedSubtree(
-              key: workshopKey,
-              child: NodeQlBrutalPressable(
-                radius: surfaceStyle.radiusMedium,
-                child: FilledButton.icon(
-                  key: const ValueKey('open-workshop'),
-                  onPressed: showNotice ?? onWorkshop,
-                  style: _nodeQlFilledButtonCornerStyle(context).copyWith(
-                    padding: const WidgetStatePropertyAll(
-                      EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+          if (!exam)
+            _DesktopFeatureGate(
+              featureName: catalog.text('toolbar.workshop'),
+              catalog: catalog,
+              builder: (showNotice) => KeyedSubtree(
+                key: workshopKey,
+                child: NodeQlBrutalPressable(
+                  radius: surfaceStyle.radiusMedium,
+                  child: FilledButton.icon(
+                    key: const ValueKey('open-workshop'),
+                    onPressed: showNotice ?? onWorkshop,
+                    style: _nodeQlFilledButtonCornerStyle(context).copyWith(
+                      padding: const WidgetStatePropertyAll(
+                        EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+                      ),
+                      textStyle: const WidgetStatePropertyAll(
+                        TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                      ),
                     ),
-                    textStyle: const WidgetStatePropertyAll(
-                      TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                    ),
+                    icon: const Icon(Icons.school_rounded, size: 22),
+                    label: Text(catalog.text('toolbar.workshop')),
                   ),
-                  icon: const Icon(Icons.school_rounded, size: 22),
-                  label: Text(catalog.text('toolbar.workshop')),
                 ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -5747,9 +6618,19 @@ class _PaletteState extends State<_Palette> {
     final surfaceStyle = NodeQlSurfaceStyle.of(context);
     final tileWidth = (widget.width - 32).clamp(160.0, 500.0);
     final query = _query.trim().toLowerCase();
-    final sourceBlocks = query.isEmpty
+    final candidates = query.isEmpty
         ? _blocksForCategory(widget.category)
         : _allSearchableBlocks();
+    final sourceBlocks = _ExamNodePolicy.maybeOf(context) == null
+        ? candidates
+        : candidates
+              .where(
+                (block) =>
+                    examBlockTypes.contains(block.type) &&
+                    (widget.category == SqlPaletteCategory.dataTypes ||
+                        block.type != BlockType.sqlText),
+              )
+              .toList(growable: false);
     final blocks = query.isEmpty
         ? sourceBlocks
         : sourceBlocks
@@ -5773,6 +6654,9 @@ class _PaletteState extends State<_Palette> {
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
             child: TextField(
+              contextMenuBuilder: _nodeInputContextMenu,
+              enableIMEPersonalizedLearning:
+                  _ExamNodePolicy.maybeOf(context) == null,
               onChanged: (value) => setState(() => _query = value),
               style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
               decoration: InputDecoration(
@@ -7025,6 +7909,7 @@ class _WorkspaceTabsBarState extends ConsumerState<_WorkspaceTabsBar> {
   @override
   Widget build(BuildContext context) {
     final catalog = widget.catalog;
+    final exam = _ExamNodePolicy.maybeOf(context) != null;
     ref.listen(
       workspaceTabsProvider.select((state) => state.activeTabId),
       (_, _) => _revealActiveTab(),
@@ -7054,52 +7939,53 @@ class _WorkspaceTabsBarState extends ConsumerState<_WorkspaceTabsBar> {
       ),
       child: Row(
         children: [
-          PopupMenuButton<WorkspaceExecutionMode>(
-            key: const ValueKey<String>('workspace-execution-mode'),
-            tooltip:
-                '${catalog.text('tabs.executionMode')}\n'
-                '${catalog.text(tabsState.executionMode == WorkspaceExecutionMode.allTabs ? 'tabs.runAll' : 'tabs.runCurrent')}',
-            initialValue: tabsState.executionMode,
-            onSelected: (mode) {
-              controller.setExecutionMode(mode);
-              widget.onWorkspaceSelected?.call();
-            },
-            itemBuilder: (context) => [
-              for (final mode in WorkspaceExecutionMode.values)
-                CheckedPopupMenuItem<WorkspaceExecutionMode>(
-                  key: ValueKey<String>('workspace-execution-${mode.name}'),
-                  value: mode,
-                  checked: tabsState.executionMode == mode,
-                  child: Text(
-                    catalog.text(
-                      mode == WorkspaceExecutionMode.allTabs
-                          ? 'tabs.runAll'
-                          : 'tabs.runCurrent',
+          if (!exam)
+            PopupMenuButton<WorkspaceExecutionMode>(
+              key: const ValueKey<String>('workspace-execution-mode'),
+              tooltip:
+                  '${catalog.text('tabs.executionMode')}\n'
+                  '${catalog.text(tabsState.executionMode == WorkspaceExecutionMode.allTabs ? 'tabs.runAll' : 'tabs.runCurrent')}',
+              initialValue: tabsState.executionMode,
+              onSelected: (mode) {
+                controller.setExecutionMode(mode);
+                widget.onWorkspaceSelected?.call();
+              },
+              itemBuilder: (context) => [
+                for (final mode in WorkspaceExecutionMode.values)
+                  CheckedPopupMenuItem<WorkspaceExecutionMode>(
+                    key: ValueKey<String>('workspace-execution-${mode.name}'),
+                    value: mode,
+                    checked: tabsState.executionMode == mode,
+                    child: Text(
+                      catalog.text(
+                        mode == WorkspaceExecutionMode.allTabs
+                            ? 'tabs.runAll'
+                            : 'tabs.runCurrent',
+                      ),
                     ),
                   ),
+              ],
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      tabsState.executionMode == WorkspaceExecutionMode.allTabs
+                          ? Icons.low_priority_rounded
+                          : Icons.play_arrow_rounded,
+                      size: 20,
+                      color: colors.muted,
+                    ),
+                    Icon(
+                      Icons.arrow_drop_down_rounded,
+                      size: 18,
+                      color: colors.muted,
+                    ),
+                  ],
                 ),
-            ],
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    tabsState.executionMode == WorkspaceExecutionMode.allTabs
-                        ? Icons.low_priority_rounded
-                        : Icons.play_arrow_rounded,
-                    size: 20,
-                    color: colors.muted,
-                  ),
-                  Icon(
-                    Icons.arrow_drop_down_rounded,
-                    size: 18,
-                    color: colors.muted,
-                  ),
-                ],
               ),
             ),
-          ),
           Expanded(
             child: ReorderableListView.builder(
               scrollDirection: Axis.horizontal,
@@ -7327,14 +8213,19 @@ class _WorkspaceTabsBarState extends ConsumerState<_WorkspaceTabsBar> {
           ),
           IconButton(
             key: const ValueKey<String>('workspace-tab-add'),
-            onPressed: () {
-              controller.addTab(
-                name: catalog.text('tabs.defaultName', {
-                  'number': '${tabsState.tabs.length + 1}',
-                }),
-              );
-              widget.onWorkspaceSelected?.call();
-            },
+            onPressed:
+                exam &&
+                    tabsState.tabs.length >=
+                        WorkspaceTabsController.maxProjectTabs
+                ? null
+                : () {
+                    controller.addTab(
+                      name: catalog.text('tabs.defaultName', {
+                        'number': '${tabsState.tabs.length + 1}',
+                      }),
+                    );
+                    widget.onWorkspaceSelected?.call();
+                  },
             tooltip: catalog.text('tabs.add'),
             icon: const Icon(Icons.add_rounded),
           ),
@@ -7411,6 +8302,8 @@ class _RenameWorkspaceTabDialogState extends State<_RenameWorkspaceTabDialog> {
       controller: _controller,
       autofocus: true,
       maxLength: 80,
+      contextMenuBuilder: _nodeInputContextMenu,
+      enableIMEPersonalizedLearning: _ExamNodePolicy.maybeOf(context) == null,
       textInputAction: TextInputAction.done,
       decoration: InputDecoration(labelText: widget.catalog.text('tabs.name')),
       onChanged: (value) => setState(() => _draft = value),
@@ -7467,6 +8360,7 @@ class _WorkspaceCanvas extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final exam = _ExamNodePolicy.maybeOf(context);
     final controller = ref.read(workspaceProvider.notifier);
     void refreshRenderedLayout(Object? _, Object? _) {
       // Node sizes depend on the translated label and the chosen SQL mode.
@@ -7476,12 +8370,14 @@ class _WorkspaceCanvas extends ConsumerWidget {
       });
     }
 
-    ref.listen(
-      translationControllerProvider.select(
-        (state) => (state.locale, state.installed, state.catalog.direction),
-      ),
-      refreshRenderedLayout,
-    );
+    if (exam == null) {
+      ref.listen(
+        translationControllerProvider.select(
+          (state) => (state.locale, state.installed, state.catalog.direction),
+        ),
+        refreshRenderedLayout,
+      );
+    }
     ref.listen(sqlModeProvider, refreshRenderedLayout);
     // Structural edits rebuild the list of block elements. Pointer movement is
     // intentionally excluded here: each block subscribes to its own visual
@@ -7532,6 +8428,7 @@ class _WorkspaceCanvas extends ConsumerWidget {
                     null) {
               return KeyEventResult.ignored;
             }
+            // These shortcuts use the workspace controller's in-memory clipboard.
             if (event.logicalKey == LogicalKeyboardKey.keyC) {
               controller.copySelected();
             } else {
@@ -7679,7 +8576,9 @@ class _WorkspaceCanvas extends ConsumerWidget {
                   child: SingleChildScrollView(
                     child: _ColumnLinkManagerCard(
                       link: selectedColumnLink,
-                      catalog: ref.watch(translationControllerProvider).catalog,
+                      catalog:
+                          exam?.catalog ??
+                          ref.watch(translationControllerProvider).catalog,
                       mode: ref.watch(sqlModeProvider),
                       sourceColor: ropeColors.source,
                       targetColor: ropeColors.target,
@@ -8232,7 +9131,9 @@ Future<void> _handleDeleteWithRootConfirmation(
   BuildContext context,
   WidgetRef ref,
 ) async {
-  final catalog = ref.read(translationControllerProvider).catalog;
+  final catalog =
+      _ExamNodePolicy.maybeOf(context)?.catalog ??
+      ref.read(translationControllerProvider).catalog;
   final workspace = ref.read(workspaceProvider);
   final selectedIds = workspace.selectedBlockIds.isNotEmpty
       ? workspace.selectedBlockIds
@@ -8558,6 +9459,11 @@ class _PointerWorkspaceLayerState
           return;
         }
         if (_secondaryPending) {
+          if (_ExamNodePolicy.maybeOf(context) != null) {
+            _secondaryPending = false;
+            _secondaryDownWorld = null;
+            return;
+          }
           final world = _secondaryDownWorld ?? _toWorld(event.localPosition);
           final link = engine.columnLinkAt(world);
           if (link != null) {
@@ -8624,6 +9530,10 @@ class _PointerWorkspaceLayerState
           final world = _toWorld(event.localPosition);
           if (!engine.selectColumnLinkAt(world)) {
             engine.selectAtWithMode(world, append: append);
+          }
+          if (_ExamNodePolicy.maybeOf(context) != null) {
+            // The palette search can release focus after the pointer-down event.
+            widget.focusNode.requestFocus();
           }
           _primaryPending = false;
           _primaryDownOnColumnLink = false;
@@ -8824,13 +9734,29 @@ class _NodeView extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final engine = ref.read(workspaceProvider.notifier);
     final mode = ref.watch(sqlModeProvider);
-    final runtime = ref.watch(sqlRuntimeProvider);
-    final translations = ref.watch(translationControllerProvider);
-    final localeCode = translations.locale.languageCode;
-    final catalog = translations.catalog;
+    var runtime = ref.watch(sqlRuntimeProvider);
+    final exam = _ExamNodePolicy.maybeOf(context);
+    if (engine.tabQueries case final queries?) {
+      final schemas = examSchemas(engine.allBlocks(), {
+        for (final schema in runtime.schemas) schema.name: schema.columns,
+      }, queries());
+      runtime = SqlRuntimeState(
+        schemas: [
+          for (final table in schemas.entries)
+            TableSchema(name: table.key, columns: table.value),
+        ],
+      );
+    }
+    final catalog =
+        exam?.catalog ?? ref.watch(translationControllerProvider).catalog;
+    final localeCode =
+        exam?.catalog.locale ??
+        ref.watch(translationControllerProvider).locale.languageCode;
     final pluginBlock = pluginBlockForNode(
       node,
-      kIsWeb ? const PluginPaletteState() : ref.watch(pluginPaletteProvider),
+      kIsWeb || exam != null
+          ? const PluginPaletteState()
+          : ref.watch(pluginPaletteProvider),
     );
     final color = pluginBlock == null
         ? _colorForNodeType(node.type)
@@ -8839,7 +9765,12 @@ class _NodeView extends ConsumerWidget {
 
     final pluginShape = pluginBlock?.shape.name;
     final visualKind = blockVisualKind(node, pluginShape: pluginShape);
-    final template = _templateForNode(node, mode, localeCode, pluginBlock);
+    final template = _ExamNodePolicy.maybeOf(context) == null
+        ? _templateForNode(node, mode, localeCode, pluginBlock)
+        : _examTemplate(
+            node,
+            _templateForNode(node, mode, localeCode, pluginBlock),
+          );
     final effectiveDiagnostic =
         diagnostic ??
         (rejected ? _dragRejectedDiagnostic(catalog, mode) : null);
@@ -9057,13 +9988,18 @@ class _NodeView extends ConsumerWidget {
       var display = reporter == null
           ? '${node.inputs[key] ?? ''}'
           : _reporterLabelForSlot(reporter, localeCode, mode, key);
-      if (key == 'table' && display.isNotEmpty && display != 'table_name') {
+      final aliasSlot = engine.inputGuard != null;
+      if (!aliasSlot &&
+          key == 'table' &&
+          display.isNotEmpty &&
+          display != 'table_name') {
         display = _selectSourceWithAlias(node, display);
         if (joinTypeForNode(node) == 'SELF' && !display.contains(' ')) {
           display = '$display AS t2';
         }
       }
       final strings = joinStrings(localeCode);
+      if (key == 'table_alias' && display.isEmpty) display = 'AS';
       final isPlaceholder = display.isEmpty || display == 'table_name';
       return Tooltip(
         message: isPlaceholder
@@ -9123,6 +10059,7 @@ class _NodeView extends ConsumerWidget {
                 Positioned.fill(
                   child: JoinNodeContent(
                     node: node,
+                    showAlias: engine.inputGuard != null,
                     sourceTable: sourceTables.isEmpty
                         ? null
                         : sourceTables.join(' + '),
@@ -9235,9 +10172,30 @@ class _NodeView extends ConsumerWidget {
             requiresReporterInput(node.type, slot.inputKey);
         return GestureDetector(
           key: ValueKey<String>('inline-slot-${node.id}-${slot.inputKey}'),
-          onTap: requiresReporter
+          onTap: requiresReporter && engine.inputGuard == null
               ? null
               : () async {
+                  if (requiresReporter) {
+                    final operator = '${node.inputs['operator'] ?? ''}'
+                        .toUpperCase();
+                    final built = await _buildExpression(
+                      context,
+                      node,
+                      engine,
+                      runtime,
+                      localeCode,
+                      subqueries: true,
+                      separators: operator.endsWith('IN')
+                          ? const [',']
+                          : operator.endsWith('BETWEEN')
+                          ? const ['AND']
+                          : const [],
+                    );
+                    if (built != null) {
+                      engine.updateInput(node, slot.inputKey, built);
+                    }
+                    return;
+                  }
                   if (slot.reporter != null) {
                     await _editReporterSlot(
                       context: context,
@@ -9271,10 +10229,8 @@ class _NodeView extends ConsumerWidget {
               ? Container(
                   width: slot.rect.width,
                   height: slot.rect.height,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
+                  alignment: Alignment.centerLeft,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
                   decoration: BoxDecoration(
                     color: highlighted
                         ? const Color(0xFF38BDF8)
@@ -9300,6 +10256,7 @@ class _NodeView extends ConsumerWidget {
                       color: Colors.white,
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
+                      height: 1,
                     ),
                   ),
                 )
@@ -9328,6 +10285,21 @@ class _NodeView extends ConsumerWidget {
       },
     );
   }
+
+  /// Exam filters additionally offer NOT and parentheses.
+  String _examTemplate(BlockNode node, String template) => switch (node.type) {
+    BlockType.sqlWhere ||
+    BlockType.sqlAnd ||
+    BlockType.sqlOr ||
+    BlockType.sqlHaving => '[open] $template [close]',
+    // The second query is the SELECT node below, not typed SQL.
+    BlockType.sqlUnion ||
+    BlockType.sqlIntersect ||
+    BlockType.sqlExcept => template.replaceAll(' [sql]', ''),
+    BlockType.sqlWith => 'WITH [name] AS [query_tab]',
+    BlockType.sqlSelect => '$template AS [table_alias]',
+    _ => template,
+  };
 
   String _templateForNode(
     BlockNode node,
@@ -9417,7 +10389,7 @@ class _NodeView extends ConsumerWidget {
   }) async {
     final reporter = slot.reporter;
     if (reporter == null) return;
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
     final nestedKey = primaryReporterInputKey(reporter.type);
     final nestedReporter = nestedKey == null
         ? null
@@ -9444,6 +10416,7 @@ class _NodeView extends ConsumerWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               TextField(
+                contextMenuBuilder: _nodeInputContextMenu,
                 controller: expressionController,
                 enabled: nestedReporter == null,
                 decoration: InputDecoration(
@@ -9452,6 +10425,7 @@ class _NodeView extends ConsumerWidget {
               ),
               const SizedBox(height: 12),
               TextField(
+                contextMenuBuilder: _nodeInputContextMenu,
                 controller: aliasController,
                 autofocus: true,
                 decoration: const InputDecoration(labelText: 'Alias'),
@@ -9664,6 +10638,7 @@ class _NodeView extends ConsumerWidget {
                 : catalog.text('editor.value'),
           ),
           content: TextField(
+            contextMenuBuilder: _nodeInputContextMenu,
             controller: controller,
             autofocus: true,
             minLines: 1,
@@ -10007,11 +10982,14 @@ class _NodeView extends ConsumerWidget {
     final rawLower = rawKey.toLowerCase();
     final normalized = text.toLowerCase();
     final inputKey = sqlInputKey(rawKey);
+    if (text.startsWith('@query:')) return _queryLabel(text);
     if (text.isEmpty) {
-      if (inputKey == 'table_alias') return 'No Alias';
+      if (inputKey == 'query_tab') return '?';
+      if (inputKey == 'table_alias') return '·';
       if (inputKey == 'select_mode') return 'ALL';
       if (inputKey == 'set_mode') return '—';
       if (inputKey == 'negation') return '—';
+      if (inputKey == 'open' || inputKey == 'close') return '·';
       if (inputKey == 'if_not_exists' ||
           inputKey == 'if_exists' ||
           inputKey == 'unique' ||
@@ -10194,7 +11172,7 @@ class _NodeView extends ConsumerWidget {
     BlockNode node,
     WorkspaceController engine,
   ) async {
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
     final key = _inputKey(node);
     if (key == null) return;
 
@@ -10203,6 +11181,7 @@ class _NodeView extends ConsumerWidget {
       context: context,
       builder: (context) => AlertDialog(
         content: TextField(
+          contextMenuBuilder: _nodeInputContextMenu,
           controller: controller,
           keyboardType: TextInputType.number,
         ),
@@ -10225,6 +11204,51 @@ class _NodeView extends ConsumerWidget {
     }
   }
 
+  static const _expressionOption = 'ƒ(x) …';
+
+  /// The other tabs as subquery choices: stored reference and name.
+  List<(String, String)> _otherTabs(WorkspaceController engine) => [
+    for (final (id, name)
+        in engine.otherTabs?.call() ?? const <(String, String)>[])
+      (examQueryReference(id, name), name),
+  ];
+
+  /// `⟨Query 2⟩` for a stored subquery reference.
+  String _queryLabel(String reference) =>
+      '⟨${reference.split(':').skip(2).join(':')}⟩';
+
+  Future<String?> _buildExpression(
+    BuildContext context,
+    BlockNode node,
+    WorkspaceController engine,
+    SqlRuntimeState runtime,
+    String localeCode, {
+    List<String> separators = const [],
+    bool subqueries = false,
+  }) {
+    final guard = engine.inputGuard!;
+    bool isExpression(String source) => guard('column', source) != null;
+    return showExamExpressionDialog(
+      context: context,
+      columns: _availableColumns(node, runtime, engine),
+      functions: examFunctions.keys.toList(growable: false),
+      localeCode: localeCode,
+      contextMenuBuilder: _nodeInputContextMenu,
+      separators: separators,
+      queries: subqueries ? _otherTabs(engine) : const [],
+      isValid: (source) {
+        if (source.isEmpty) return false;
+        if (separators.contains(',')) {
+          return splitSqlProjectionList(source).every(isExpression);
+        }
+        if (separators.contains('AND')) {
+          return splitSqlRange(source, isExpression);
+        }
+        return isExpression(source);
+      },
+    );
+  }
+
   Future<void> _editSlot({
     required BuildContext context,
     required String slotKey,
@@ -10235,7 +11259,7 @@ class _NodeView extends ConsumerWidget {
     required SqlRuntimeState runtime,
     required String localeCode,
   }) async {
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
     final mappedKey = sqlInputKey(slotKey);
     if (node.type == BlockType.sqlFunction && mappedKey == 'function') {
       await _editSqliteFunctionNode(
@@ -10260,6 +11284,16 @@ class _NodeView extends ConsumerWidget {
         selectedTable: selectedTable,
         hasJoins: joined != null,
         localeCode: localeCode,
+        aggregates: engine.inputGuard != null,
+        buildExpression: engine.inputGuard == null
+            ? null
+            : () =>
+                  _buildExpression(context, node, engine, runtime, localeCode),
+        distinct: '${node.inputs['distinct'] ?? ''}' == 'true',
+        onDistinct: engine.inputGuard == null
+            ? null
+            : (distinct) =>
+                  engine.updateInput(node, 'distinct', distinct ? 'true' : ''),
       );
       if (picked != null) {
         engine.updateInput(node, mappedKey, picked);
@@ -10288,8 +11322,23 @@ class _NodeView extends ConsumerWidget {
           localeCode: localeCode,
         ),
       );
+      if (picked == _expressionOption && context.mounted) {
+        final built = await _buildExpression(
+          context,
+          node,
+          engine,
+          runtime,
+          localeCode,
+        );
+        if (built != null) {
+          engine.updateInput(node, mappedKey, built);
+        }
+        return;
+      }
       if (picked != null) {
-        if (mappedKey == 'columns') {
+        if (mappedKey == 'open' || mappedKey == 'close') {
+          engine.updateInput(node, mappedKey, picked == '·' ? '' : picked);
+        } else if (mappedKey == 'columns') {
           final current = '${node.inputs[mappedKey] ?? ''}';
           if (picked.startsWith('__REMOVE__:')) {
             final column = picked.substring('__REMOVE__:'.length);
@@ -10325,6 +11374,7 @@ class _NodeView extends ConsumerWidget {
       context: context,
       builder: (context) => AlertDialog(
         content: TextField(
+          contextMenuBuilder: _nodeInputContextMenu,
           controller: controller,
           keyboardType: multiline ? TextInputType.multiline : null,
           minLines: multiline ? 4 : 1,
@@ -10347,11 +11397,50 @@ class _NodeView extends ConsumerWidget {
       ),
     );
     if (parsed != null) {
+      final previous = _tableQualifier(node);
       engine.updateInput(
         node,
         mappedKey,
         _normalizeInputValue(mappedKey, parsed),
       );
+      if (mappedKey == 'table_alias' && engine.inputGuard != null) {
+        _renameQualifier(node, engine, previous, _tableQualifier(node));
+      }
+    }
+  }
+
+  /// The name the columns of a SELECT or JOIN table are qualified with.
+  String _tableQualifier(BlockNode node) {
+    final alias = '${node.inputs['table_alias'] ?? ''}'.trim();
+    return alias.isNotEmpty ? alias : '${node.inputs['table'] ?? ''}'.trim();
+  }
+
+  /// Columns picked before an alias was set follow the new name.
+  void _renameQualifier(
+    BlockNode node,
+    WorkspaceController engine,
+    String from,
+    String to,
+  ) {
+    if (from.isEmpty || to.isEmpty || from == to) return;
+    final reference = RegExp(
+      '(?<![\\w."\'])${RegExp.escape(from)}\\.',
+      unicode: true,
+    );
+    final query = _queryOf(node, engine);
+    for (BlockNode? next = query; next != null; next = next.next) {
+      if (next != query && next.type == BlockType.sqlSelect) break;
+      for (final key in const [
+        'columns',
+        'column',
+        'expr',
+        'left_column',
+        'right_column',
+      ]) {
+        final value = next.inputs[key];
+        if (value is! String || !value.contains(reference)) continue;
+        engine.updateInput(next, key, value.replaceAll(reference, '$to.'));
+      }
     }
   }
 
@@ -10431,6 +11520,7 @@ class _NodeView extends ConsumerWidget {
                   ),
                   const SizedBox(height: 12),
                   TextField(
+                    contextMenuBuilder: _nodeInputContextMenu,
                     controller: argsController,
                     decoration: InputDecoration(
                       labelText: localeCode == 'de'
@@ -10531,6 +11621,9 @@ class _NodeView extends ConsumerWidget {
       'pragma_value',
       'explain_mode',
       'alter_action',
+      'open',
+      'close',
+      'query_tab',
     };
     final dropdownMapped = <String>{
       'table',
@@ -10609,7 +11702,15 @@ class _NodeView extends ConsumerWidget {
       // dropdown only contains `*`, so reopening the displayed `id` leaves a
       // modal overlay in front of all following slots with no matching choice.
       final current = '${node.inputs[mappedKey] ?? ''}'.trim();
-      final options = <String>[if (current.isNotEmpty) current, '*', ...cols];
+      final options = <String>[
+        if (current.isNotEmpty) current,
+        '*',
+        ...cols,
+        if (node.type == BlockType.sqlOrderBy && engine.inputGuard != null)
+          ...examSelectAliases(engine.allBlocks()),
+        if (engine.inputGuard != null && !isJoinType(node.type))
+          _expressionOption,
+      ];
       return _distinctInlineOptions(
         isJoinType(node.type)
             ? options.where((value) => value != '*')
@@ -10637,7 +11738,7 @@ class _NodeView extends ConsumerWidget {
       if (isJoinType(node.type)) {
         return const ['=', '!=', '<>', '>', '>=', '<', '<='];
       }
-      return const <String>[
+      return <String>[
         '=',
         '!=',
         '<>',
@@ -10653,7 +11754,20 @@ class _NodeView extends ConsumerWidget {
         'NOT BETWEEN',
         'IS NULL',
         'IS NOT NULL',
+        if (engine.inputGuard != null) ...const ['EXISTS', 'NOT EXISTS'],
       ];
+    }
+
+    if (mappedKey == 'query_tab') {
+      return [for (final (reference, _) in _otherTabs(engine)) reference];
+    }
+
+    if (mappedKey == 'open') {
+      return const <String>['·', '(', '((', 'NOT', 'NOT (', 'NOT (('];
+    }
+
+    if (mappedKey == 'close') {
+      return const <String>['·', ')', '))'];
     }
 
     if (mappedKey == 'select_mode') {
@@ -10793,7 +11907,10 @@ class _NodeView extends ConsumerWidget {
     SqlRuntimeState runtime,
     WorkspaceController engine,
   ) {
-    final joined = _joinedSelectOptions(node, runtime);
+    // Exam answers cannot be typed, so every clause of a joined query has to
+    // list the columns of all its tables.
+    final query = engine.inputGuard == null ? node : _queryOf(node, engine);
+    final joined = _joinedSelectOptions(query, runtime);
     if (joined != null) return joined.columns;
     final linkedSource = engine.columnSourceForNode(node.id);
     if (linkedSource != null) {
@@ -10817,6 +11934,20 @@ class _NodeView extends ConsumerWidget {
               .toSet()
               .toList(growable: false)
         : schema.first.columns;
+  }
+
+  /// The SELECT node whose chain contains [node], or [node] itself.
+  BlockNode _queryOf(BlockNode node, WorkspaceController engine) {
+    var query = node;
+    for (final block in engine.allBlocks()) {
+      if (block.type != BlockType.sqlSelect) continue;
+      // The closest SELECT above wins: UNION adds a second one to a chain.
+      for (var next = block.next; next != null; next = next.next) {
+        if (next.type == BlockType.sqlSelect) break;
+        if (next.id == node.id) query = block;
+      }
+    }
+    return query;
   }
 
   ({List<String> columns, Map<String, String> baseReferences})?
@@ -10895,6 +12026,19 @@ class _NodeView extends ConsumerWidget {
     SqlRuntimeState runtime,
     WorkspaceController engine,
   ) {
+    if (engine.inputGuard != null &&
+        isJoinType(node.type) &&
+        (mappedKey == 'left_column' || mappedKey == 'right_column')) {
+      return <String>{
+        for (final table in engine.sourceTablesBeforeNode(node.id))
+          ..._qualifiedColumnsForTable(runtime, table),
+        if ('${node.inputs['table'] ?? ''}'.trim().isNotEmpty)
+          ..._qualifiedColumnsForTable(
+            runtime,
+            _selectSourceWithAlias(node, '${node.inputs['table']}'),
+          ),
+      }.toList(growable: false);
+    }
     final linkedSource = engine.columnSourceForNode(node.id);
     if (mappedKey != 'right_column' && linkedSource != null) {
       final linkedColumns = engine.outputColumnsForNode(linkedSource.id);
@@ -10972,24 +12116,59 @@ class _NodeView extends ConsumerWidget {
     required String selectedTable,
     required bool hasJoins,
     required String localeCode,
+    bool aggregates = false,
+    Future<String?> Function()? buildExpression,
+    bool distinct = false,
+    ValueChanged<bool>? onDistinct,
   }) {
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
     var selectAll = currentValue.trim() == '*';
+    var distinctRows = distinct;
+    var countRows = false;
+    var countRowsAlias = '';
+    final aggregated = <String, String>{};
     final selectedColumns = <String>{};
     final aliases = <String, String>{};
     final dateTimeColumns = <String>{};
     for (final projection in _selectedColumns(currentValue)) {
       final parts = _projectionParts(projection);
+      var projected = parts.expression;
+      String? aggregate;
+      if (aggregates) {
+        if (projected.toUpperCase() == 'COUNT(*)') {
+          countRows = true;
+          countRowsAlias = parts.alias;
+          continue;
+        }
+        final call = RegExp(
+          '^(${examAggregates.join('|')})\\((.+)\\)\$',
+          caseSensitive: false,
+        ).firstMatch(projected);
+        final inner = call?.group(2)?.trim();
+        // Other expressions, such as a second aggregate of the same column,
+        // stay whole entries.
+        if (call != null &&
+            columns.contains(
+              baseColumnReferences[inner!.toLowerCase()] ?? inner,
+            ) &&
+            !selectedColumns.contains(
+              baseColumnReferences[inner.toLowerCase()] ?? inner,
+            )) {
+          aggregate = call.group(1)!.toUpperCase();
+          projected = call.group(2)!.trim();
+        }
+      }
       final dateTimeMatch = RegExp(
         r"^datetime\(\s*(.+?)\s*,\s*'unixepoch'\s*\)$",
         caseSensitive: false,
-      ).firstMatch(parts.expression);
-      final expression = dateTimeMatch?.group(1)?.trim() ?? parts.expression;
+      ).firstMatch(projected);
+      final expression = dateTimeMatch?.group(1)?.trim() ?? projected;
       final column =
           baseColumnReferences[expression.toLowerCase()] ?? expression;
       if (column.isEmpty) continue;
       selectedColumns.add(column);
       aliases[column] = parts.alias;
+      if (aggregate != null) aggregated[column] = aggregate;
       if (dateTimeMatch != null) dateTimeColumns.add(column);
     }
     final options = <String>{...columns, ...selectedColumns};
@@ -11017,6 +12196,7 @@ class _NodeView extends ConsumerWidget {
                   ),
                 ),
                 CheckboxListTile(
+                  key: const ValueKey<String>('select-all-columns'),
                   value: selectAll,
                   secondary: const Icon(Icons.select_all),
                   title: Text(simpleAllColumnsLabel(localeCode)),
@@ -11024,6 +12204,8 @@ class _NodeView extends ConsumerWidget {
                     setDialogState(() {
                       selectAll = selected == true;
                       if (selectAll) {
+                        countRows = false;
+                        aggregated.clear();
                         selectedColumns.clear();
                         aliases.clear();
                         dateTimeColumns.clear();
@@ -11031,6 +12213,61 @@ class _NodeView extends ConsumerWidget {
                     });
                   },
                 ),
+                if (aggregates) ...[
+                  CheckboxListTile(
+                    key: const ValueKey<String>('select-count-rows'),
+                    value: countRows,
+                    secondary: const Icon(Icons.functions_rounded),
+                    title: const Text('COUNT(*)'),
+                    onChanged: (selected) => setDialogState(() {
+                      countRows = selected == true;
+                      if (countRows) selectAll = false;
+                    }),
+                  ),
+                  if (countRows)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(56, 0, 16, 8),
+                      child: TextFormField(
+                        contextMenuBuilder: _nodeInputContextMenu,
+                        key: const ValueKey<String>('select-count-rows-alias'),
+                        initialValue: countRowsAlias,
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          prefixIcon: Icon(Icons.label_outline_rounded),
+                          labelText: 'AS',
+                        ),
+                        onChanged: (alias) => countRowsAlias = alias.trim(),
+                      ),
+                    ),
+                ],
+                if (onDistinct != null)
+                  CheckboxListTile(
+                    key: const ValueKey<String>('select-distinct'),
+                    value: distinctRows,
+                    secondary: const Icon(Icons.filter_1_rounded),
+                    title: const Text('DISTINCT'),
+                    onChanged: (selected) =>
+                        setDialogState(() => distinctRows = selected == true),
+                  ),
+                if (buildExpression != null)
+                  ListTile(
+                    key: const ValueKey<String>('select-add-expression'),
+                    leading: const Icon(Icons.add_rounded),
+                    title: Text(
+                      localeCode == 'de'
+                          ? 'Ausdruck hinzufügen ƒ(x)'
+                          : 'Add expression ƒ(x)',
+                    ),
+                    onTap: () async {
+                      final built = await buildExpression();
+                      if (built == null || !context.mounted) return;
+                      setDialogState(() {
+                        selectAll = false;
+                        options.add(built);
+                        selectedColumns.add(built);
+                      });
+                    },
+                  ),
                 if (options.isNotEmpty) const Divider(height: 1),
                 for (final column in options)
                   Column(
@@ -11053,6 +12290,7 @@ class _NodeView extends ConsumerWidget {
                                   } else {
                                     selectedColumns.remove(column);
                                     aliases.remove(column);
+                                    aggregated.remove(column);
                                     dateTimeColumns.remove(column);
                                   }
                                 });
@@ -11064,6 +12302,7 @@ class _NodeView extends ConsumerWidget {
                           child: Column(
                             children: [
                               TextFormField(
+                                contextMenuBuilder: _nodeInputContextMenu,
                                 key: ValueKey<String>(
                                   'select-column-alias-$column',
                                 ),
@@ -11081,30 +12320,55 @@ class _NodeView extends ConsumerWidget {
                                     aliases[column] = alias.trim(),
                               ),
                               const SizedBox(height: 4),
-                              CheckboxListTile(
-                                key: ValueKey<String>(
-                                  'select-column-datetime-$column',
-                                ),
-                                contentPadding: EdgeInsets.zero,
-                                controlAffinity:
-                                    ListTileControlAffinity.leading,
-                                value: dateTimeColumns.contains(column),
-                                title: Text("datetime($column, 'unixepoch')"),
-                                subtitle: Text(
-                                  localeCode == 'de'
-                                      ? 'Unix-Zeitstempel in Datum und Uhrzeit umwandeln'
-                                      : 'Convert a Unix timestamp to date and time',
-                                ),
-                                onChanged: (enabled) {
-                                  setDialogState(() {
-                                    if (enabled == true) {
-                                      dateTimeColumns.add(column);
+                              if (aggregates && columns.contains(column))
+                                DropdownButton<String>(
+                                  key: ValueKey<String>(
+                                    'select-column-aggregate-$column',
+                                  ),
+                                  isExpanded: true,
+                                  value: aggregated[column] ?? '',
+                                  items: [
+                                    for (final name in ['', ...examAggregates])
+                                      DropdownMenuItem(
+                                        value: name,
+                                        child: Text(name.isEmpty ? '—' : name),
+                                      ),
+                                  ],
+                                  onChanged: (name) => setDialogState(() {
+                                    if (name == null || name.isEmpty) {
+                                      aggregated.remove(column);
                                     } else {
+                                      aggregated[column] = name;
                                       dateTimeColumns.remove(column);
                                     }
-                                  });
-                                },
-                              ),
+                                  }),
+                                ),
+                              if (!aggregates || columns.contains(column))
+                                CheckboxListTile(
+                                  key: ValueKey<String>(
+                                    'select-column-datetime-$column',
+                                  ),
+                                  contentPadding: EdgeInsets.zero,
+                                  controlAffinity:
+                                      ListTileControlAffinity.leading,
+                                  value: dateTimeColumns.contains(column),
+                                  title: Text("datetime($column, 'unixepoch')"),
+                                  subtitle: Text(
+                                    localeCode == 'de'
+                                        ? 'Unix-Zeitstempel in Datum und Uhrzeit umwandeln'
+                                        : 'Convert a Unix timestamp to date and time',
+                                  ),
+                                  onChanged: (enabled) {
+                                    setDialogState(() {
+                                      if (enabled == true) {
+                                        aggregated.remove(column);
+                                        dateTimeColumns.add(column);
+                                      } else {
+                                        dateTimeColumns.remove(column);
+                                      }
+                                    });
+                                  },
+                                ),
                             ],
                           ),
                         ),
@@ -11124,22 +12388,37 @@ class _NodeView extends ConsumerWidget {
               child: Text(catalog.text('common.cancel')),
             ),
             FilledButton(
-              onPressed: selectAll || selectedColumns.isNotEmpty
-                  ? () => Navigator.of(context).pop(
-                      selectAll
-                          ? '*'
-                          : options
-                                .where(selectedColumns.contains)
-                                .map(
-                                  (column) => _projectionWithAlias(
+              onPressed: selectAll || selectedColumns.isNotEmpty || countRows
+                  ? () {
+                      onDistinct?.call(distinctRows);
+                      Navigator.of(context).pop(
+                        selectAll
+                            ? '*'
+                            : [
+                                // Exam answers cannot be retyped, so the order of
+                                // ticking decides the column order there.
+                                for (final column
+                                    in aggregates
+                                        ? selectedColumns
+                                        : options.where(
+                                            selectedColumns.contains,
+                                          ))
+                                  _projectionWithAlias(
                                     dateTimeColumns.contains(column)
                                         ? "datetime($column, 'unixepoch')"
-                                        : column,
+                                        : aggregated[column] == null
+                                        ? column
+                                        : '${aggregated[column]}($column)',
                                     aliases[column],
                                   ),
-                                )
-                                .join(', '),
-                    )
+                                if (countRows)
+                                  _projectionWithAlias(
+                                    'COUNT(*)',
+                                    countRowsAlias,
+                                  ),
+                              ].join(', '),
+                      );
+                    }
                   : null,
               child: Text(catalog.text('common.ok')),
             ),
@@ -11178,7 +12457,8 @@ class _NodeView extends ConsumerWidget {
     required String localeCode,
     String? header,
   }) async {
-    final catalog = translationCatalogOf(context);
+    final catalog = _nodeEditorCatalog(context);
+    final exam = _ExamNodePolicy.maybeOf(context);
     final completer = Completer<String?>();
     final textController = TextEditingController();
     OverlayEntry? entry;
@@ -11190,6 +12470,7 @@ class _NodeView extends ConsumerWidget {
       final activeEntry = entry;
       entry = null;
       activeEntry?.remove();
+      exam?.onInlineOption(null);
       if (!completer.isCompleted) completer.complete(value);
       textController.dispose();
     }
@@ -11202,219 +12483,246 @@ class _NodeView extends ConsumerWidget {
     final workbenchColors = NodeQlWorkbenchColors.of(context);
     final surfaceStyle = NodeQlSurfaceStyle.of(context);
     final foreground = Theme.of(context).colorScheme.onSurface;
-    final openedRevision = ProviderScope.containerOf(
-      context,
-      listen: false,
-    ).read(workspaceProvider).revision;
+    final container = ProviderScope.containerOf(context, listen: false);
+    final openedRevision = container.read(workspaceProvider).revision;
+    final themes = exam == null
+        ? null
+        : InheritedTheme.capture(from: context, to: overlay.context);
     entry = OverlayEntry(
-      builder: (ctx) => Stack(
-        children: [
-          Consumer(
-            builder: (context, ref, _) {
-              final revision = ref.watch(
-                workspaceProvider.select((state) => state.revision),
-              );
-              if (revision != openedRevision ||
-                  ref
-                          .read(workspaceProvider.notifier)
-                          .findAnyNodeById(nodeId) ==
-                      null) {
-                WidgetsBinding.instance.addPostFrameCallback((_) => close());
-              }
-              return const SizedBox.shrink();
-            },
-          ),
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: () => close(),
+      builder: (ctx) {
+        final picker = Stack(
+          children: [
+            Consumer(
+              builder: (context, ref, _) {
+                final revision = ref.watch(
+                  workspaceProvider.select((state) => state.revision),
+                );
+                if (revision != openedRevision ||
+                    ref
+                            .read(workspaceProvider.notifier)
+                            .findAnyNodeById(nodeId) ==
+                        null) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) => close());
+                }
+                return const SizedBox.shrink();
+              },
             ),
-          ),
-          Positioned(
-            left: _clampOverlayLeft(
-              context,
-              anchor.dx - overlayWidth / 2,
-              overlayWidth,
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: () => close(),
+              ),
             ),
-            top: _clampOverlayTop(context, anchor.dy + 8, maxHeight),
-            child: Material(
-              color: Colors.transparent,
-              child: Container(
-                key: const ValueKey('inline-option-overlay'),
-                width: overlayWidth,
-                constraints: BoxConstraints(maxHeight: maxHeight),
-                decoration: surfaceStyle.surfaceDecoration(
-                  color: workbenchColors.panelElevated,
-                  borderColor: workbenchColors.border,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (header != null)
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 8,
-                              ),
-                              decoration: BoxDecoration(
-                                color: workbenchColors.panel,
-                                border: Border(
-                                  bottom: BorderSide(
-                                    color: workbenchColors.border,
+            Positioned(
+              left: _clampOverlayLeft(
+                context,
+                anchor.dx - overlayWidth / 2,
+                overlayWidth,
+              ),
+              top: _clampOverlayTop(context, anchor.dy + 8, maxHeight),
+              child: Material(
+                color: Colors.transparent,
+                child: Container(
+                  key: const ValueKey('inline-option-overlay'),
+                  width: overlayWidth,
+                  constraints: BoxConstraints(maxHeight: maxHeight),
+                  decoration: surfaceStyle.surfaceDecoration(
+                    color: workbenchColors.panelElevated,
+                    borderColor: workbenchColors.border,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (header != null)
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: workbenchColors.panel,
+                                  border: Border(
+                                    bottom: BorderSide(
+                                      color: workbenchColors.border,
+                                    ),
+                                  ),
+                                ),
+                                child: Text(
+                                  header,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: workbenchColors.muted,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
                                   ),
                                 ),
                               ),
-                              child: Text(
-                                header,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: workbenchColors.muted,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                          Flexible(
-                            child: options.isEmpty
-                                ? Padding(
-                                    padding: const EdgeInsets.all(10),
-                                    child: Align(
-                                      alignment: Alignment.centerLeft,
-                                      child: Text(
-                                        catalog.text('editor.noSchemaOptions'),
-                                        style: TextStyle(
-                                          color: workbenchColors.muted,
+                            Flexible(
+                              child: options.isEmpty
+                                  ? Padding(
+                                      padding: const EdgeInsets.all(10),
+                                      child: Align(
+                                        alignment: Alignment.centerLeft,
+                                        child: Text(
+                                          catalog.text(
+                                            'editor.noSchemaOptions',
+                                          ),
+                                          style: TextStyle(
+                                            color: workbenchColors.muted,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                  )
-                                : ListView.builder(
-                                    shrinkWrap: true,
-                                    itemCount: options.length,
-                                    itemBuilder: (_, i) => InkWell(
-                                      onTap: () => close(options[i]),
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 10,
-                                        ),
-                                        child: Align(
-                                          alignment: Alignment.centerLeft,
-                                          child: Row(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              // Column name (or any non‑remove option)
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    Text(
-                                                      _localizedOptionLabel(
-                                                        options[i],
-                                                        localeCode,
-                                                      ),
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: TextStyle(
-                                                        color: foreground,
-                                                        fontWeight:
-                                                            FontWeight.w700,
-                                                      ),
-                                                    ),
-                                                    if (_localizedOptionSubtitle(
-                                                          options[i],
-                                                          localeCode,
-                                                        )
-                                                        case final subtitle?)
-                                                      Padding(
-                                                        padding:
-                                                            const EdgeInsets.only(
-                                                              top: 2,
-                                                            ),
-                                                        child: Text(
-                                                          subtitle,
-                                                          maxLines: 2,
-                                                          overflow: TextOverflow
-                                                              .ellipsis,
-                                                          style: TextStyle(
-                                                            color:
-                                                                workbenchColors
-                                                                    .muted,
-                                                            fontSize: 12,
-                                                            height: 1.15,
-                                                          ),
+                                    )
+                                  : ListView.builder(
+                                      shrinkWrap: true,
+                                      itemCount: options.length,
+                                      itemBuilder: (_, i) => InkWell(
+                                        onTap: () => close(options[i]),
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 10,
+                                          ),
+                                          child: Align(
+                                            alignment: Alignment.centerLeft,
+                                            child: Row(
+                                              mainAxisAlignment:
+                                                  MainAxisAlignment
+                                                      .spaceBetween,
+                                              children: [
+                                                // Column name (or any non‑remove option)
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    children: [
+                                                      Text(
+                                                        options[i].startsWith(
+                                                              '@query:',
+                                                            )
+                                                            ? _queryLabel(
+                                                                options[i],
+                                                              )
+                                                            : _localizedOptionLabel(
+                                                                options[i],
+                                                                localeCode,
+                                                              ),
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: TextStyle(
+                                                          color: foreground,
+                                                          fontWeight:
+                                                              FontWeight.w700,
                                                         ),
                                                       ),
-                                                  ],
+                                                      if (_localizedOptionSubtitle(
+                                                            options[i],
+                                                            localeCode,
+                                                          )
+                                                          case final subtitle?)
+                                                        Padding(
+                                                          padding:
+                                                              const EdgeInsets.only(
+                                                                top: 2,
+                                                              ),
+                                                          child: Text(
+                                                            subtitle,
+                                                            maxLines: 2,
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                            style: TextStyle(
+                                                              color:
+                                                                  workbenchColors
+                                                                      .muted,
+                                                              fontSize: 12,
+                                                              height: 1.15,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                    ],
+                                                  ),
                                                 ),
-                                              ),
-                                              // If this is a removal entry, show a small remove‑icon.
-                                              if (options[i].startsWith(
-                                                '__REMOVE__:',
-                                              ))
-                                                const Icon(
-                                                  Icons.remove_circle,
-                                                  size: 16,
-                                                  color: Colors.redAccent,
-                                                ),
-                                            ],
+                                                // If this is a removal entry, show a small remove‑icon.
+                                                if (options[i].startsWith(
+                                                  '__REMOVE__:',
+                                                ))
+                                                  const Icon(
+                                                    Icons.remove_circle,
+                                                    size: 16,
+                                                    color: Colors.redAccent,
+                                                  ),
+                                              ],
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
-                                  ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Divider(height: 1, color: workbenchColors.border),
-                    Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: textController,
-                              style: TextStyle(color: foreground),
-                              decoration: InputDecoration(
-                                isDense: true,
-                                hintText: catalog.text('editor.customValue'),
-                                hintStyle: TextStyle(
-                                  color: workbenchColors.muted,
-                                ),
-                                border: const OutlineInputBorder(),
-                              ),
                             ),
-                          ),
-                          const SizedBox(width: 6),
-                          IconButton(
-                            onPressed: () => close(textController.text.trim()),
-                            icon: Icon(Icons.check, color: foreground),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
+                      if (exam == null) ...[
+                        Divider(height: 1, color: workbenchColors.border),
+                        Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  contextMenuBuilder: _nodeInputContextMenu,
+                                  controller: textController,
+                                  style: TextStyle(color: foreground),
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    hintText: catalog.text(
+                                      'editor.customValue',
+                                    ),
+                                    hintStyle: TextStyle(
+                                      color: workbenchColors.muted,
+                                    ),
+                                    border: const OutlineInputBorder(),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              IconButton(
+                                onPressed: () =>
+                                    close(textController.text.trim()),
+                                icon: Icon(Icons.check, color: foreground),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
-      ),
+          ],
+        );
+        return themes == null
+            ? picker
+            : UncontrolledProviderScope(
+                container: container,
+                child: themes.wrap(picker),
+              );
+      },
     );
 
     overlay.insert(entry!);
+    exam?.onInlineOption(() => close());
     return completer.future;
   }
 
@@ -11691,6 +12999,8 @@ class _NodeView extends ConsumerWidget {
       'NOT BETWEEN',
       'IS NULL',
       'IS NOT NULL',
+      'EXISTS',
+      'NOT EXISTS',
     };
     if (known.contains(normalized)) return normalized;
     if (normalized == '=>') return '>=';
@@ -13693,6 +15003,18 @@ class _SqlCommandOutputWindowState extends State<_SqlCommandOutputWindow> {
   @override
   Widget build(BuildContext context) {
     final colors = NodeQlWorkbenchColors.of(context);
+    final exam = _ExamNodePolicy.maybeOf(context) != null;
+    final commandText = Text(
+      widget.sql.isEmpty
+          ? widget.catalog.text('runtime.sqlOutput')
+          : widget.sql,
+      textDirection: widget.sql.isEmpty ? null : TextDirection.ltr,
+      style: TextStyle(
+        fontFamily: 'monospace',
+        color: colors.sqlText,
+        height: 1.35,
+      ),
+    );
     return _FloatingRuntimeWindow(
       key: const ValueKey<String>('sqlite-command-output-window'),
       rect: widget.rect,
@@ -13709,7 +15031,7 @@ class _SqlCommandOutputWindowState extends State<_SqlCommandOutputWindow> {
       onLeftResizeUpdate: widget.onLeftResizeUpdate,
       onLeftResizeEnd: widget.onLeftResizeEnd,
       actions: [
-        if (widget.showCustomModeToggle)
+        if (!exam && widget.showCustomModeToggle)
           IconButton(
             key: const ValueKey<String>('toggle-custom-sql'),
             onPressed: widget.onToggleCustomMode,
@@ -13727,32 +15049,21 @@ class _SqlCommandOutputWindowState extends State<_SqlCommandOutputWindow> {
               size: 20,
             ),
           ),
-        IconButton(
-          key: const ValueKey<String>('copy-sql-command'),
-          onPressed: widget.sql.trim().isEmpty ? null : _copySql,
-          tooltip: widget.catalog.text('runtime.copySql'),
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints.tightFor(width: 38, height: 38),
-          icon: const Icon(Icons.copy_rounded, size: 19),
-        ),
+        if (!exam)
+          IconButton(
+            key: const ValueKey<String>('copy-sql-command'),
+            onPressed: widget.sql.trim().isEmpty ? null : _copySql,
+            tooltip: widget.catalog.text('runtime.copySql'),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 38, height: 38),
+            icon: const Icon(Icons.copy_rounded, size: 19),
+          ),
       ],
       child: ColoredBox(
         color: colors.panel,
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(14),
-          child: SelectionArea(
-            child: Text(
-              widget.sql.isEmpty
-                  ? widget.catalog.text('runtime.sqlOutput')
-                  : widget.sql,
-              textDirection: widget.sql.isEmpty ? null : TextDirection.ltr,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                color: colors.sqlText,
-                height: 1.35,
-              ),
-            ),
-          ),
+          child: exam ? commandText : SelectionArea(child: commandText),
         ),
       ),
     );
@@ -13891,41 +15202,42 @@ class _OutputPreviewFloatingWindowState
         constraints: const BoxConstraints.tightFor(width: 38, height: 38),
         icon: const Icon(Icons.fullscreen_rounded, size: 20),
       ),
-      SizedBox(
-        width: 38,
-        height: 38,
-        child: PopupMenuButton<String>(
-          key: const ValueKey<String>('preview-export-menu'),
-          enabled: _hasRows,
-          tooltip: _actionText('export'),
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 264, maxWidth: 360),
-          icon: const Icon(Icons.ios_share_rounded, size: 19),
-          onSelected: (value) {
-            switch (value) {
-              case 'csv':
-                _export(SqlResultExportFormat.csv);
-              case 'json':
-                _export(SqlResultExportFormat.json);
-              case 'tsv':
-                _export(SqlResultExportFormat.tsv);
-              case 'copy-tsv':
-                _copyAsTsv();
-            }
-          },
-          itemBuilder: (context) => <PopupMenuEntry<String>>[
-            for (final format in SqlResultExportFormat.values)
+      if (_ExamNodePolicy.maybeOf(context) == null)
+        SizedBox(
+          width: 38,
+          height: 38,
+          child: PopupMenuButton<String>(
+            key: const ValueKey<String>('preview-export-menu'),
+            enabled: _hasRows,
+            tooltip: _actionText('export'),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 264, maxWidth: 360),
+            icon: const Icon(Icons.ios_share_rounded, size: 19),
+            onSelected: (value) {
+              switch (value) {
+                case 'csv':
+                  _export(SqlResultExportFormat.csv);
+                case 'json':
+                  _export(SqlResultExportFormat.json);
+                case 'tsv':
+                  _export(SqlResultExportFormat.tsv);
+                case 'copy-tsv':
+                  _copyAsTsv();
+              }
+            },
+            itemBuilder: (context) => <PopupMenuEntry<String>>[
+              for (final format in SqlResultExportFormat.values)
+                PopupMenuItem<String>(
+                  value: format.name,
+                  child: Text('Export ${sqlResultExportLabel(format)}'),
+                ),
               PopupMenuItem<String>(
-                value: format.name,
-                child: Text('Export ${sqlResultExportLabel(format)}'),
+                value: 'copy-tsv',
+                child: Text(_actionText('copy')),
               ),
-            PopupMenuItem<String>(
-              value: 'copy-tsv',
-              child: Text(_actionText('copy')),
-            ),
-          ],
+            ],
+          ),
         ),
-      ),
     ],
     child: _SqlResultTable(
       runtime: widget.runtime,

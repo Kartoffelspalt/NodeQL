@@ -32,6 +32,13 @@ migrate_working_dir/
 .pub/
 /build/
 /coverage/
+/tool/bla/node_modules/
+
+# Local BLA outputs and obfuscation recovery data
+.bla-hardened/
+.bla-protected/
+.blarc
+/build-private/
 
 # Symbolication related
 app.*.symbols
@@ -54,7 +61,6 @@ CLAUDE.md
 ./codex/settings.local.json
 CODEX_API_KEY.txt
 CODEX.md
-AGENTS.md
 
 # Local secrets and signing material
 .env
@@ -66,6 +72,10 @@ AGENTS.md
 *.pem
 *.key
 key.properties
+
+# Exam supervision material: codes, keys and sample solutions
+examples/*/Aufsicht/
+*.secret
 
 # VSCode related
 .vscode/

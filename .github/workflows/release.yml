@@ -41,7 +41,7 @@ jobs:
       should-release: ${{ steps.release.outputs.should-release }}
       release-pr-number: ${{ steps.retry-release.outputs.pr-number || steps.release-notes.outputs.pr-number }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - name: Verify the release pull request for this retry
@@ -134,10 +134,20 @@ jobs:
     if: needs.prepare.outputs.should-release == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tool/bla/package-lock.json
+      - name: Test BLA release checks
+        working-directory: tool/bla
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - name: Test release version validation
         run: python3 -m unittest discover -s test/tool -p '*_test.py'
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -165,8 +175,8 @@ jobs:
       NODEQL_TRANSLATION_CONCURRENCY: ${{ vars.NODEQL_TRANSLATION_CONCURRENCY || '3' }}
       NODEQL_TRANSLATION_LOCALES: ${{ vars.NODEQL_TRANSLATION_LOCALES || 'de,fr,es,it,pt,tr,ar,ja,ko,zh' }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -178,7 +188,7 @@ jobs:
         run: |
           scope="$(printf '%s\n' "$NODEQL_TRANSLATION_MODEL" "$NODEQL_TRANSLATION_LOCALES" | sha256sum | cut -d ' ' -f 1)"
           echo "scope=${scope}" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: restore-translations
         with:
           path: build/ai-translations
@@ -193,7 +203,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TRANSLATION_BUILD_NUMBER: ${{ needs.prepare.outputs.build-number }}
         run: dart run tool/generate_translations.dart --revision="$TRANSLATION_BUILD_NUMBER"
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: >-
           ${{ !cancelled() && steps.generate-translations.outcome != 'skipped' &&
             hashFiles('build/ai-translations/state.json', 'build/ai-translations/state.json.*.partial.json') != '' }}
@@ -234,13 +244,13 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: tar -C build/translation-site -czf "nodeql-translations-${RELEASE_VERSION}.tar.gz" translations
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.catalog.outputs.has-packs == 'true'
         with:
           name: translation-packages
           path: build/translation-site/translations
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.catalog.outputs.has-packs == 'true'
         with:
           name: nodeql-translations
@@ -253,17 +263,16 @@ jobs:
     if: needs.prepare.outputs.should-release == 'true'
     runs-on: ubuntu-latest
     env:
-      LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
+      HAS_LINUX_GPG_SECRETS: ${{ secrets.LINUX_GPG_PRIVATE_KEY != '' && secrets.LINUX_GPG_PASSPHRASE != '' }}
       LINUX_GPG_KEY_ID: ${{ vars.LINUX_GPG_KEY_ID }}
-      LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.translations.outputs.has-packs == 'true'
         with:
           name: translation-packages
           path: assets/translations
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -276,19 +285,33 @@ jobs:
       - name: Build Linux bundle
         run: >
           flutter build linux --release
+          --obfuscate
+          --split-debug-info="${{ runner.temp }}/nodeql-symbols/linux"
           -t lib/main.dart
           --dart-define=NODEQL_RELEASE_OWNER=${{ github.repository_owner }}
           --dart-define=NODEQL_RELEASE_REPOSITORY=${{ github.event.repository.name }}
           --dart-define=NODEQL_TRANSLATION_MANIFEST_URL=${{ env.TRANSLATION_MANIFEST_URL }}
           --dart-define=NODEQL_TRANSLATION_CONTRIBUTION_URL=${{ env.TRANSLATION_CONTRIBUTION_URL }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tool/bla/package-lock.json
+      - name: Check Linux release exposure with BLA
+        run: |
+          npm ci --prefix tool/bla --ignore-scripts --no-audit --no-fund
+          node tool/bla/check-release.mjs build/linux/x64/release/bundle --native lib/libapp.so
       - name: Package Linux bundle and Debian package
         shell: bash
         run: |
           PUBSPEC_VERSION="$(sed -n 's/^version: *//p' pubspec.yaml)"
           RELEASE_VERSION="${PUBSPEC_VERSION%%+*}"
+          DESKTOP_ID=digital.codespiresolutions.nodeql
+          ICON_PATH=/usr/lib/nodeql/data/flutter_assets/assets/appicon/iconv4dark.png
           tar -C build/linux/x64/release/bundle -czf "nodeql-linux-x64-${RELEASE_VERSION}.tar.gz" .
           mkdir -p package/DEBIAN package/usr/lib/nodeql package/usr/bin package/usr/share/applications
           cp -R build/linux/x64/release/bundle/. package/usr/lib/nodeql/
+          test -s "package${ICON_PATH}"
           ln -s /usr/lib/nodeql/nodeql package/usr/bin/nodeql
           cat > package/DEBIAN/control <<EOF
           Package: nodeql
@@ -301,11 +324,13 @@ jobs:
           Homepage: https://github.com/${{ github.repository }}
           Description: Local-first visual SQL learning and development
           EOF
-          cat > package/usr/share/applications/nodeql.desktop <<EOF
+          cat > "package/usr/share/applications/${DESKTOP_ID}.desktop" <<EOF
           [Desktop Entry]
           Name=NodeQL
           Comment=Visual SQL learning and development
           Exec=/usr/bin/nodeql
+          Icon=${ICON_PATH}
+          StartupWMClass=${DESKTOP_ID}
           Terminal=false
           Type=Application
           Categories=Development;Education;
@@ -314,12 +339,13 @@ jobs:
       - name: Import Linux release signing key
         if: >-
           ${{
-            env.LINUX_GPG_PRIVATE_KEY != '' &&
-            env.LINUX_GPG_PASSPHRASE != '' &&
+            env.HAS_LINUX_GPG_SECRETS == 'true' &&
             env.LINUX_GPG_KEY_ID != '' &&
             env.LINUX_GPG_KEY_ID != '__SET_ME__'
           }}
         shell: bash
+        env:
+          LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
         run: |
           export GNUPGHOME="${RUNNER_TEMP}/nodeql-gpg"
           install -d -m 700 "${GNUPGHOME}"
@@ -328,12 +354,13 @@ jobs:
       - name: Sign Linux packages
         if: >-
           ${{
-            env.LINUX_GPG_PRIVATE_KEY != '' &&
-            env.LINUX_GPG_PASSPHRASE != '' &&
+            env.HAS_LINUX_GPG_SECRETS == 'true' &&
             env.LINUX_GPG_KEY_ID != '' &&
             env.LINUX_GPG_KEY_ID != '__SET_ME__'
           }}
         shell: bash
+        env:
+          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
         run: |
           export GNUPGHOME="${RUNNER_TEMP}/nodeql-gpg"
           for artifact in nodeql-linux-x64-*.tar.gz nodeql_*_amd64.deb; do
@@ -343,7 +370,7 @@ jobs:
               --armor --detach-sign "${artifact}"
             gpg --batch --verify "${artifact}.asc" "${artifact}"
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nodeql-linux
           path: |
@@ -360,15 +387,14 @@ jobs:
     runs-on: macos-latest
     env:
       SPARKLE_PUBLIC_ED_KEY: ${{ secrets.SPARKLE_PUBLIC_ED_KEY }}
-      APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      HAS_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
       APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
-      APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+      HAS_APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY_BASE64 != '' }}
       APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
       APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.translations.outputs.has-packs == 'true'
         with:
           name: translation-packages
@@ -397,7 +423,7 @@ jobs:
               exit(1)
             }
           ' "${SPARKLE_PUBLIC_ED_KEY}"
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -406,12 +432,14 @@ jobs:
       - name: Import Apple Developer ID certificate
         if: >-
           ${{
-            env.APPLE_CERTIFICATE_P12_BASE64 != '' &&
-            env.APPLE_CERTIFICATE_PASSWORD != '' &&
+            env.HAS_APPLE_CERTIFICATE == 'true' &&
             env.APPLE_SIGNING_IDENTITY != '' &&
             env.APPLE_SIGNING_IDENTITY != '__SET_ME__'
           }}
         shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
           CERTIFICATE_PATH="${RUNNER_TEMP}/nodeql-developer-id.p12"
           KEYCHAIN_PATH="${RUNNER_TEMP}/nodeql-signing.keychain-db"
@@ -430,11 +458,22 @@ jobs:
       - name: Build macOS application
         run: >
           flutter build macos --release
+          --obfuscate
+          --split-debug-info="${{ runner.temp }}/nodeql-symbols/macos"
           -t lib/main.dart
           --dart-define=NODEQL_RELEASE_OWNER=${{ github.repository_owner }}
           --dart-define=NODEQL_RELEASE_REPOSITORY=${{ github.event.repository.name }}
           --dart-define=NODEQL_TRANSLATION_MANIFEST_URL=${{ env.TRANSLATION_MANIFEST_URL }}
           --dart-define=NODEQL_TRANSLATION_CONTRIBUTION_URL=${{ env.TRANSLATION_CONTRIBUTION_URL }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tool/bla/package-lock.json
+      - name: Check macOS release exposure with BLA
+        run: |
+          npm ci --prefix tool/bla --ignore-scripts --no-audit --no-fund
+          node tool/bla/check-release.mjs build/macos/Build/Products/Release/NodeQL.app --native Contents/Frameworks/App.framework/App
       - name: Configure macOS updates
         if: env.SPARKLE_PUBLIC_ED_KEY != ''
         shell: bash
@@ -453,8 +492,7 @@ jobs:
             plutil -remove 'com\.apple\.security\.get-task-allow' "${ENTITLEMENTS}"
           fi
 
-          if [[ -n "${APPLE_CERTIFICATE_P12_BASE64}" &&
-                -n "${APPLE_CERTIFICATE_PASSWORD}" &&
+          if [[ "${HAS_APPLE_CERTIFICATE}" == 'true' &&
                 -n "${APPLE_SIGNING_IDENTITY}" &&
                 "${APPLE_SIGNING_IDENTITY}" != '__SET_ME__' ]]; then
             SIGN_ARGS=(--sign "${APPLE_SIGNING_IDENTITY}" --timestamp --options runtime)
@@ -491,11 +529,10 @@ jobs:
       - name: Notarize and staple macOS disk images
         if: >-
           ${{
-            env.APPLE_CERTIFICATE_P12_BASE64 != '' &&
-            env.APPLE_CERTIFICATE_PASSWORD != '' &&
+            env.HAS_APPLE_CERTIFICATE == 'true' &&
             env.APPLE_SIGNING_IDENTITY != '' &&
             env.APPLE_SIGNING_IDENTITY != '__SET_ME__' &&
-            env.APPLE_NOTARY_KEY_BASE64 != '' &&
+            env.HAS_APPLE_NOTARY_KEY == 'true' &&
             env.APPLE_NOTARY_KEY_ID != '' &&
             env.APPLE_NOTARY_KEY_ID != '__SET_ME__' &&
             env.APPLE_NOTARY_ISSUER_ID != '' &&
@@ -503,6 +540,7 @@ jobs:
           }}
         shell: bash
         env:
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           NOTARY_KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
@@ -552,7 +590,7 @@ jobs:
           EOF
           printf '%s\n' "${SPARKLE_PRIVATE_ED_KEY}" | "${SIGN_UPDATE}" --ed-key-file - nodeql-macos-appcast.xml
           xmllint --noout nodeql-macos-appcast.xml
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nodeql-macos
           path: |
@@ -566,16 +604,15 @@ jobs:
     if: needs.prepare.outputs.should-release == 'true'
     runs-on: windows-latest
     env:
-      WINDOWS_CERTIFICATE_P12_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_P12_BASE64 }}
-      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      HAS_WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE_P12_BASE64 != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.translations.outputs.has-packs == 'true'
         with:
           name: translation-packages
           path: assets/translations
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -584,14 +621,30 @@ jobs:
       - name: Build Windows bundle
         run: >
           flutter build windows --release
+          --obfuscate
+          --split-debug-info="${{ runner.temp }}/nodeql-symbols/windows"
           -t lib/main.dart
           --dart-define=NODEQL_RELEASE_OWNER=${{ github.repository_owner }}
           --dart-define=NODEQL_RELEASE_REPOSITORY=${{ github.event.repository.name }}
           --dart-define=NODEQL_TRANSLATION_MANIFEST_URL=${{ env.TRANSLATION_MANIFEST_URL }}
           --dart-define=NODEQL_TRANSLATION_CONTRIBUTION_URL=${{ env.TRANSLATION_CONTRIBUTION_URL }}
-      - name: Decode Windows code-signing certificate
-        if: ${{ env.WINDOWS_CERTIFICATE_P12_BASE64 != '' && env.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tool/bla/package-lock.json
+      - name: Check Windows release exposure with BLA
         shell: pwsh
+        run: |
+          npm ci --prefix tool/bla --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'BLA installation failed.' }
+          node tool/bla/check-release.mjs build/windows/x64/runner/Release --native data/app.so
+          if ($LASTEXITCODE -ne 0) { throw 'BLA release inspection failed.' }
+      - name: Decode Windows code-signing certificate
+        if: ${{ env.HAS_WINDOWS_CERTIFICATE == 'true' }}
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_P12_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_P12_BASE64 }}
         run: |
           $certificatePath = Join-Path $env:RUNNER_TEMP 'nodeql-codesigning.pfx'
           [System.IO.File]::WriteAllBytes(
@@ -605,8 +658,10 @@ jobs:
           "WINDOWS_CERTIFICATE_PATH=$certificatePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "WINDOWS_SIGNTOOL_PATH=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Sign Windows application files
-        if: ${{ env.WINDOWS_CERTIFICATE_P12_BASE64 != '' && env.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+        if: ${{ env.HAS_WINDOWS_CERTIFICATE == 'true' }}
         shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           $releaseDir = (Resolve-Path 'build/windows/x64/runner/Release').Path
           Get-ChildItem $releaseDir -File -Recurse |
@@ -670,8 +725,10 @@ jobs:
           & $iscc $issPath
           if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
       - name: Sign Windows installer
-        if: ${{ env.WINDOWS_CERTIFICATE_P12_BASE64 != '' && env.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+        if: ${{ env.HAS_WINDOWS_CERTIFICATE == 'true' }}
         shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           $pubspecVersion = (Select-String -Path pubspec.yaml -Pattern '^version:\s*(.+)$').Matches.Groups[1].Value
           $releaseVersion = $pubspecVersion.Split('+')[0]
@@ -708,7 +765,7 @@ jobs:
 
           $zipPath = Join-Path $env:GITHUB_WORKSPACE "nodeql-windows-x64-$env:RELEASE_VERSION-portable.zip"
           [System.IO.Compression.ZipFile]::CreateFromDirectory($portableDir, $zipPath)
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nodeql-windows
           path: |
@@ -732,7 +789,7 @@ jobs:
       contents: write
       pull-requests: read
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
           pattern: nodeql-*

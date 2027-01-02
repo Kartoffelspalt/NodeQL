@@ -5,6 +5,9 @@ project(nodeql LANGUAGES CXX)
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.
 set(BINARY_NAME "nodeql")
+if("$ENV{NODEQL_WINDOWS_SCHOOL}" STREQUAL "1")
+  set(BINARY_NAME "nodeql-school")
+endif()
 
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.

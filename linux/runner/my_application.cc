@@ -14,6 +14,7 @@ struct _MyApplication {
   char** dart_entrypoint_arguments;
   FlMethodChannel* menu_channel;
   GtkWidget* recent_projects_menu;
+  GtkWidget* menu_bar;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -100,6 +101,18 @@ static void menu_method_call_cb(FlMethodChannel* channel,
                                 FlMethodCall* method_call,
                                 gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
+  if (g_strcmp0(fl_method_call_get_name(method_call), "activateExam") == 0) {
+    gtk_widget_hide(self->menu_bar);
+    g_autoptr(FlValue) result = fl_value_new_bool(TRUE);
+    fl_method_call_respond_success(method_call, result, nullptr);
+    return;
+  }
+  if (g_strcmp0(fl_method_call_get_name(method_call), "leaveExam") == 0) {
+    gtk_widget_show(self->menu_bar);
+    g_autoptr(FlValue) result = fl_value_new_bool(TRUE);
+    fl_method_call_respond_success(method_call, result, nullptr);
+    return;
+  }
   if (g_strcmp0(fl_method_call_get_name(method_call), "setRecentProjects") !=
       0) {
     fl_method_call_respond_not_implemented(method_call, nullptr);
@@ -198,6 +211,14 @@ static void my_application_activate(GApplication* application) {
   gtk_window_maximize(window);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
+  g_autofree gchar* icon_path = g_build_filename(
+      fl_dart_project_get_assets_path(project), "assets", "appicon",
+      "iconv4dark.png", nullptr);
+  // Keep the icon small enough for the X11 window property.
+  g_autoptr(GdkPixbuf) icon = gdk_pixbuf_new_from_file_at_scale(
+      icon_path, 128, 128, TRUE, nullptr);
+  gtk_window_set_icon(window, icon);
+
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
 
@@ -209,8 +230,8 @@ static void my_application_activate(GApplication* application) {
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
   GtkWidget* column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_box_pack_start(GTK_BOX(column), create_menu_bar(self, window), FALSE,
-                     FALSE, 0);
+  self->menu_bar = create_menu_bar(self, window);
+  gtk_box_pack_start(GTK_BOX(column), self->menu_bar, FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(column), GTK_WIDGET(view), TRUE, TRUE, 0);
   gtk_widget_show(column);
   gtk_container_add(GTK_CONTAINER(window), column);
